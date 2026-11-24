@@ -18,13 +18,13 @@ import {
   chainGate,
   requireChain,
   resolveProviderId,
-  sessionGate,
+  signInGate,
   type App,
   type RouteDeps,
 } from "../deps.js";
 import { ApiError, badRequest } from "../errors.js";
 import { budgeted, pageOf, Paging } from "../paging.js";
-import { AsOfBlock, BEARER, errors, HexOut, Int, Uint32, UsdOut } from "../schemas/common.js";
+import { AsOfBlock, SIGN_IN, errors, HexOut, Int, Uint32, UsdOut } from "../schemas/common.js";
 import { sendFailure } from "../chain-failure.js";
 import { formatUsd } from "../../money.js";
 
@@ -39,18 +39,18 @@ import { formatUsd } from "../../money.js";
  * resolved through the providers projection to the `provider_id` the snapshot
  * names.
  *
- * **The session is a transport gate and nothing else** (R14). It is required —
+ * **The sign-in is a transport gate and nothing else** (R14). It is required —
  * this door writes a durable row and spends the relayer's gas, so it is not a
- * surface to leave open to anyone with a socket — but the session's address and
+ * surface to leave open to anyone with a socket — but the signed-in address and
  * the recovered signer are deliberately never compared, exactly as on
- * `/evm/ops`. Comparing them would imply the session carried an authority it
- * does not have, and a node that trusted a session here would be a node that
+ * `/evm/ops`. Comparing them would imply the sign-in carried an authority it
+ * does not have, and a node that trusted a sign-in here would be a node that
  * could publish prices for a provider that never signed them.
  *
  * ```
  * 200 {provider_id, signed_at, published, tx_hash}   landed on chain
  * 400 invalid_request_error   malformed / too many quotes / clock skew   not retryable
- * 401 authentication_error    no session                                 not retryable
+ * 401 invalid_sign_in         no valid sign-in                           not retryable
  * 403 invalid_op_signature    the signer is not that provider            not retryable
  * 409 invalid_request_error   stale, or superseded on chain              not retryable
  * 413                         body past this door's own limit            not retryable
@@ -129,15 +129,15 @@ export function askRoutes(app: App, deps: RouteDeps): void {
       bodyLimit: MAX_PUSH_BYTES,
       // The transport gate ahead of the parse, so an anonymous caller never
       // reaches the validation, the recover, the store or the relayer's gas.
-      onRequest: [chainGate(deps.chain), sessionGate(deps.db)],
+      onRequest: [chainGate(deps.chain), signInGate(deps)],
       schema: {
         tags: ["asks"],
         summary: "Publish an ask snapshot",
         description:
           "The provider's whole book, signed; this node lands it on chain and pays the gas. " +
-          "The session is a transport gate only: the signature is the authority. " +
+          "The sign-in is a transport gate only: the signature is the authority. " +
           "`409 stale_snapshot` or `superseded` when a newer snapshot stands.",
-        security: BEARER,
+        security: SIGN_IN,
         body: PushBody,
         response: {
           200: Type.Object({

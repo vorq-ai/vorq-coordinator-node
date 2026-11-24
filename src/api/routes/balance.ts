@@ -2,62 +2,71 @@ import { Type } from "typebox";
 import { encodeFunctionData, getAddress, type Abi, type Hex } from "viem";
 import { jobRegistryAbi } from "../../abi/jobRegistry.js";
 import { atFloor, chainParams, type Chain, type ChainParams } from "../../chain/client.js";
+import { hasCodeAtFloor, walletNotDeployed } from "../../chain/owner-sig.js";
 import { decodeRevert, isVerdict } from "../../chain/revert.js";
 import type { Address } from "../../config.js";
 import { formatUsd } from "../../money.js";
-import { UINT128_MAX } from "../../orders.js";
 import { sendFailure, viewRead } from "../chain-failure.js";
-import { chainGate, requireChain, sessionGate, type App, type RouteDeps } from "../deps.js";
-import { ApiError, badRequest } from "../errors.js";
-import { fundsOf, underOwnerFunds } from "../funding.js";
+import {
+  addressOf,
+  chainGate,
+  requireChain,
+  signerOf,
+  signInGate,
+  type App,
+  type RouteDeps,
+} from "../deps.js";
+import { ApiError } from "../errors.js";
+import { exitAtOf, fundsOf, underOwnerFunds } from "../funding.js";
 import { moneyLimiter } from "../rate-limit.js";
 import {
   Address as AddressIn,
-  BEARER,
+  SIGN_IN,
   errors,
   Hex32,
   HexOut,
+  Int,
+  Nullable,
+  OwnerSig,
   SafeUint,
-  Sig65,
   Usd,
   UsdOut,
 } from "../schemas/common.js";
 import { usdParam } from "../usd.js";
 
 /**
- * The prepaid balance: `GET /v1/balance`, `POST /v1/deposits` and
- * `POST /v1/withdrawals`.
+ * The prepaid balance: `GET /v1/balance` and `POST /v1/deposits`.
  *
  * A client pays for jobs from a balance `JobRegistry` holds for it. A claim
  * locks the job's `cap + feeCap + gasFee` out of it; settlement returns what
- * the job did not use. These doors are how money gets in and out, and both
- * writes are **gasless for the client**: each carries one signature the
- * contract verifies, and this node's relayer pays the gas, exactly as for every
- * other relayed op.
+ * the job did not use. A deposit is **gasless for the client**: an EIP-3009
+ * `ReceiveWithAuthorization` from the owner to the registry, under the payment
+ * token's own domain, `validAfter = 0`, a random nonce, which this node's
+ * relayer sends; `JobRegistry.deposit` pulls it and credits `value − depositFee`.
+ * The owner may be a contract wallet: the token checks its signature through
+ * ERC-1271, and the simulate is what checks it here.
  *
- *   * **deposit** — an EIP-3009 `ReceiveWithAuthorization` from the owner to the
- *     registry, under the payment token's own domain, `validAfter = 0`, a random
- *     nonce. `JobRegistry.deposit` pulls it and credits `value − depositFee`.
- *   * **withdraw** — `Withdraw(uint128 amount,uint64 issuedAt)` on the "VORQ Jobs"
- *     domain, signed by the owner; the registry transfers to the owner.
+ * Withdrawing is a full-balance exit no door here takes part in: the owner sends
+ * `JobRegistry.requestWithdraw()` from its own wallet, which sets `exit_at` 24 h
+ * out and makes `claim` refuse it, and once `exit_at` has passed anyone may send
+ * `withdraw(owner)` — this node's withdraw keeper does (`keepers/withdrawals.ts`).
  *
- * **Authority is the signature; the session is a transport gate only**, as on
+ * **Authority is the signature; the sign-in is a transport gate only**, as on
  * every other door. The owner is in the body because the chain needs it, and a
- * session for one wallet relaying another's signed deposit is as harmless as a
+ * sign-in of one wallet relaying another's signed deposit is as harmless as a
  * stranger relaying it: the contract only ever moves the signer's own funds.
  *
- * Both writes simulate the exact transaction from the relayer before any gas is
- * spent, and run under the owner's funds queue (`underOwnerFunds`), so a
- * withdrawal reads a balance no concurrent deposit, withdrawal, post or batch
- * hold of the same owner is about to change.
+ * The deposit simulates the exact transaction from the relayer before any gas
+ * is spent, and runs under the owner's funds queue (`underOwnerFunds`), so no
+ * concurrent post or batch hold of the same owner decides against a balance it
+ * is about to change.
  *
  * ```
- * 200 {owner, balance, reserved, available, deposit_fee}   all three
+ * 200 {owner, balance, reserved, available, deposit_fee, exit_at}   both
  * 400 invalid_request_error             malformed                   not retryable
- * 400 payer_has_code                    deposit from a code account not retryable
- * 401 authentication_error              no session                  not retryable
+ * 401 invalid_sign_in                   no valid sign-in            not retryable
  * 409 {error:{code:"<ContractError>"}}  THE CHAIN REFUSED IT        not retryable
- * 409 insufficient_balance              withdrawal past available   not retryable
+ * 409 wallet_not_deployed               no code, non-65-byte sig    not retryable
  * 429 busy / rate_limit_exceeded        see `api/queue.ts`, `rate-limit.ts`
  * 503 relay_unavailable / chain_unreachable                             RETRYABLE
  * 504 receipt_timeout                   broadcast, no receipt in time not retryable
@@ -65,15 +74,12 @@ import { usdParam } from "../usd.js";
  *
  * `balance` is `JobRegistry.balanceOf` at the node's floor — already net of every
  * claimed job's lock — `reserved` is what this owner's open orders will lock when
- * they are claimed, and `available` is the difference: what a new order or a
- * withdrawal can draw on.
+ * they are claimed, and `available` is the difference: what a new order can draw
+ * on.
  */
 
-/** How long the node waits for a relayed deposit's or withdrawal's receipt. */
+/** How long the node waits for a relayed deposit's receipt. */
 const RECEIPT_TIMEOUT_MS = 60_000;
-
-/** The withdraw op's freshness window, the contract's `_freshJobOp`: ±600 s inclusive. */
-const OP_WINDOW_SECONDS = 600n;
 
 const ABIS: readonly Abi[] = [jobRegistryAbi as Abi];
 
@@ -100,13 +106,19 @@ const BalanceBody = Type.Object({
   owner: HexOut("The owner, checksummed."),
   balance: UsdOut("JobRegistry.balanceOf: the prepaid balance, net of every claimed job's lock."),
   reserved: UsdOut("What this owner's open orders will lock when they are claimed."),
-  available: UsdOut("balance − reserved, floored at 0: what a new order or a withdrawal can draw on."),
+  available: UsdOut("balance − reserved, floored at 0: what a new order can draw on."),
   deposit_fee: UsdOut("The flat fee the registry takes from each deposit."),
+  exit_at: Nullable(
+    Int(
+      "JobRegistry.exitAt, unix seconds: when a requested withdrawal pays the whole balance out. " +
+        "null when none is pending; while one is, no new order can lock this balance.",
+    ),
+  ),
 });
 
 export function balanceRoutes(app: App, deps: RouteDeps): void {
   const limiter = moneyLimiter(deps.config.moneyRateLimit);
-  const gate = [chainGate(deps.chain), sessionGate(deps.db)];
+  const gate = [chainGate(deps.chain), signInGate(deps)];
 
   // Built on first use, as in `post.ts`: the app is constructible without a
   // chain, and the cache must outlive the request.
@@ -122,7 +134,11 @@ export function balanceRoutes(app: App, deps: RouteDeps): void {
       viewRead("config_read", () => config.depositFee()),
     ]);
     const now = BigInt(Math.floor(Date.now() / 1000));
-    const funds = await fundsOf(chain, deps.db, deps.config.addresses.jobRegistry, owner, feeBps, now);
+    const { jobRegistry } = deps.config.addresses;
+    const [funds, exitAt] = await Promise.all([
+      fundsOf(chain, deps.db, jobRegistry, owner, feeBps, now),
+      exitAtOf(chain, jobRegistry, owner),
+    ]);
     const { decimals } = deps.config.addresses;
     return {
       owner,
@@ -130,6 +146,7 @@ export function balanceRoutes(app: App, deps: RouteDeps): void {
       reserved: formatUsd(funds.reserved, decimals),
       available: formatUsd(funds.available, decimals),
       deposit_fee: formatUsd(depositFee, decimals),
+      exit_at: exitAt === 0n ? null : Number(exitAt),
     };
   }
 
@@ -139,15 +156,14 @@ export function balanceRoutes(app: App, deps: RouteDeps): void {
       onRequest: gate,
       schema: {
         tags: ["balance"],
-        summary: "Read a prepaid balance",
-        security: BEARER,
-        querystring: Type.Object({ owner: AddressIn() }),
-        response: { 200: BalanceBody, ...errors(400, 401, 503) },
+        summary: "Read the signed-in wallet's prepaid balance",
+        security: SIGN_IN,
+        response: { 200: BalanceBody, ...errors(401, 503) },
       },
     },
     async (request) => {
     const chain = requireChain(deps.chain);
-    return balanceBody(chain, getAddress(request.query.owner) as Address);
+    return balanceBody(chain, addressOf(signerOf(request)));
     },
   );
 
@@ -162,13 +178,17 @@ export function balanceRoutes(app: App, deps: RouteDeps): void {
           "Relays one EIP-3009 `ReceiveWithAuthorization` from `owner` to the JobRegistry " +
           "(`validAfter` 0). The registry credits `value − deposit_fee`. An authorization already " +
           "used answers the current balance.",
-        security: BEARER,
+        security: SIGN_IN,
         body: Type.Object({
           owner: AddressIn({ description: "The depositor, who signs the authorization." }),
           value: Usd({ description: "What the authorization moves, in USD, deposit fee included." }),
           valid_before: SafeUint({ description: "The authorization's deadline, unix seconds." }),
           nonce: Hex32({ description: "The authorization's random nonce." }),
-          auth_sig: Sig65({ description: "EIP-3009 `ReceiveWithAuthorization` under the token's domain." }),
+          auth_sig: OwnerSig({
+            description:
+              "EIP-3009 `ReceiveWithAuthorization` under the token's domain: 65 bytes from a key, or the " +
+              "owner's ERC-1271 signature.",
+          }),
         }),
         response: { 200: BalanceBody, ...errors(400, 401, 409, 429, 503, 504) },
       },
@@ -181,23 +201,8 @@ export function balanceRoutes(app: App, deps: RouteDeps): void {
     const validBefore = BigInt(request.body.valid_before);
     const nonce = request.body.nonce.toLowerCase() as Hex;
 
-    // The payment token validates `receiveWithAuthorization` through
-    // `SignatureChecker`: an owner carrying code is routed to ERC-1271, and its
-    // plain EOA signature fails inside the token however well it recovers off
-    // chain. Refused here with the cause named, rather than by a revert in the
-    // token's own words.
-    if (await viewRead("payer_code_read", () => chain.hasCode(owner))) {
-      throw new ApiError(
-        400,
-        "invalid_request",
-        `owner ${owner} carries contract code, and this deposit cannot be collected: the ` +
-          "payment token validates a code-bearing authorizer through ERC-1271, not ecrecover. " +
-          "Deposit from an account with no code — an undelegated EOA — or remove the account's " +
-          "EIP-7702 delegation and deposit again",
-        "owner",
-        "payer_has_code",
-      );
-    }
+    const authSig = request.body.auth_sig as Hex;
+    await requireDeployedFor(chain, owner, authSig);
 
     const used = () =>
       viewRead("authorization_state_read", () =>
@@ -215,7 +220,7 @@ export function balanceRoutes(app: App, deps: RouteDeps): void {
     const data = encodeFunctionData({
       abi: jobRegistryAbi,
       functionName: "deposit",
-      args: [owner, value, validBefore, nonce, request.body.auth_sig as Hex],
+      args: [owner, value, validBefore, nonce, authSig],
     });
 
     return underOwnerFunds(owner, async () => {
@@ -238,78 +243,15 @@ export function balanceRoutes(app: App, deps: RouteDeps): void {
     });
     },
   );
+}
 
-  app.post(
-    "/v1/withdrawals",
-    {
-      onRequest: gate,
-      schema: {
-        tags: ["balance"],
-        summary: "Withdraw from a prepaid balance",
-        description:
-          "Relays `withdraw(owner, amount, issuedAt, signature)`, signed by the owner over " +
-          "`Withdraw {amount, issuedAt}` on the JobRegistry's domain. Refused `409 " +
-          "insufficient_balance` past `available`; `issued_at` within ±600 s and above the owner's " +
-          "last withdrawal.",
-        security: BEARER,
-        body: Type.Object({
-          owner: AddressIn({ description: "The owner, who signs the withdrawal." }),
-          amount: Usd({ description: "What to transfer to the owner, in USD." }),
-          issued_at: SafeUint({ description: "Unix seconds." }),
-          signature: Sig65({ description: "EIP-712 `Withdraw` over the JobRegistry's v2 domain." }),
-        }),
-        response: { 200: BalanceBody, ...errors(400, 401, 409, 429, 503, 504) },
-      },
-    },
-    async (request, reply) => {
-    const chain = requireChain(deps.chain);
-    const { addresses } = deps.config;
-    const owner = getAddress(request.body.owner) as Address;
-    const amount = usdParam(request.body.amount, addresses.decimals, "amount");
-    if (amount === 0n || amount > UINT128_MAX) {
-      throw badRequest("amount must be more than 0 and fit a uint128", "amount");
-    }
-    const issuedAt = BigInt(request.body.issued_at);
-
-    // The contract's own ±600 s, refused before an `eth_call` is spent on it.
-    const now = BigInt(Math.floor(Date.now() / 1000));
-    if (issuedAt + OP_WINDOW_SECONDS < now || issuedAt > now + OP_WINDOW_SECONDS) {
-      throw refusal("StaleOp", "issued_at is not within 600 s of this node's clock", "issued_at");
-    }
-
-    const data = encodeFunctionData({
-      abi: jobRegistryAbi,
-      functionName: "withdraw",
-      args: [owner, amount, issuedAt, request.body.signature as Hex],
-    });
-
-    return underOwnerFunds(owner, async () => {
-      // What the owner's open orders will lock stays: an order this node holds
-      // was accepted against this balance, and a withdrawal under it would
-      // leave the order unclaimable.
-      const body = await balanceBody(chain, owner);
-      const available = usdParam(body.available, addresses.decimals, "available");
-      if (amount > available) {
-        throw new ApiError(
-          409,
-          "invalid_request",
-          `owner ${owner} has ${body.available} USD available — its balance less what its open ` +
-            `orders will lock — and this withdrawal asks for ${request.body.amount}`,
-          "amount",
-          "insufficient_balance",
-        );
-      }
-      const release = limiter.take(owner, 0n);
-      try {
-        await simulateThenRelay(chain, addresses.jobRegistry, data);
-      } catch (error) {
-        release();
-        throw error;
-      }
-      return reply.code(200).send(await balanceBody(chain, owner));
-    });
-    },
-  );
+/**
+ * `409 wallet_not_deployed` for a signature longer or shorter than a key's from an
+ * owner with no code: a contract wallet not yet deployed, which the token cannot
+ * check. A 65-byte signature needs no read — the simulate decides it.
+ */
+async function requireDeployedFor(chain: Chain, owner: Address, signature: Hex): Promise<void> {
+  if (signature.length !== 2 + 2 * 65 && !(await hasCodeAtFloor(chain, owner))) throw walletNotDeployed(owner);
 }
 
 /** `409`, refused, with the reason as `code`. Not retryable (R57). */
@@ -321,9 +263,9 @@ function refusal(code: string, message: string, param: string | null): ApiError 
  * `eth_call` the exact transaction from the relayer, then send it, then wait for
  * its receipt.
  *
- * At the node's floor, like every op the relayer sends: a withdrawal follows
- * the deposit or settlement this node just relayed, and `latest` on a
- * load-balanced endpoint can be a node that has not seen it.
+ * At the node's floor, like every op the relayer sends: `latest` on a
+ * load-balanced endpoint can be a node that has not seen what this node just
+ * relayed.
  *
  * A refusal is a verdict only if the endpoint actually returned one (R72): an
  * unreachable endpoint, a rate limit or an empty relayer wallet is the node's

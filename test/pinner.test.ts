@@ -26,6 +26,7 @@ import {
   stubPinsDb,
   type StubStore,
 } from "./support/stub-store.js";
+import { signIn } from "./support/siwx.js";
 import { stubChain, testConfig, type StubChain } from "./support/stub-chain.js";
 import { EIP712_NAMES } from "../src/orders.js";
 
@@ -64,7 +65,6 @@ const TEST_DATABASE_URL = process.env.TEST_DATABASE_URL;
 
 const TEST_SCHEMA = "vorq_pin_test";
 
-const SESSION = "vorq_sess_0123456789abcdef0123456789abcdef";
 
 /** A throwaway scalar. It has never held value on any chain. */
 const provider = privateKeyToAccount(`0x${"44".repeat(32)}`);
@@ -814,22 +814,6 @@ describe("a permanently misconfigured object store", () => {
   const settleDb = (): Db =>
     ({
       query: (async (text: string, params?: readonly unknown[]) => {
-        if (text.includes("FROM sessions")) {
-          return {
-            rows:
-              params?.[0] === SESSION
-                ? [
-                    {
-                      token: SESSION,
-                      address: Buffer.alloc(20, 0x77),
-                      role: "provider",
-                      provider_id: PROVIDER_ID,
-                      expires_at: 4_102_444_800n,
-                    },
-                  ]
-                : [],
-          };
-        }
         if (text.includes("FROM providers")) return { rows: [{ provider_id: PROVIDER_ID }] };
         if (text.includes("INSERT INTO pins")) return { rows: [{ s3_key: params?.[1] }] };
         // The settle's exit terms, read from the job's row before anything is filed.
@@ -910,7 +894,7 @@ describe("a permanently misconfigured object store", () => {
     return server.inject({
       method: "POST",
       url: "/evm/ops",
-      headers: { authorization: `Bearer ${SESSION}` },
+      headers: await signIn(provider, { chainId: testConfig().addresses.chainId }),
       payload: {
         op: "settle",
         job_id: jobId,

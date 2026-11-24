@@ -42,7 +42,7 @@ A request body is limited to 20 MiB. Within it, a container or result can be sen
 | Purpose | Uploaded by | Referenced as |
 | --- | --- | --- |
 | `input` | the order's owner | `container_cid` on `POST /v1/jobs` |
-| `result` | the provider's session address | `result_cid` on a `settle` op |
+| `result` | the provider's signed-in address | `result_cid` on a `settle` op |
 | `batch` | the batch owner | `input_file_id` on `POST /v1/batches` |
 
 An upload can only be referenced by the address that made it.

@@ -1,70 +1,78 @@
 ---
 title: Authenticate with a wallet
-description: Get a session token for a client or provider wallet and use it on the routes that need one.
+description: Sign a SIGN-IN-WITH-X header with a client or provider wallet and send it on the routes that need one.
 ---
 
-A session token proves to one coordinator that you control an address. You need one for file uploads, batches, the prepaid balance and every provider write. Posting and cancelling jobs need none: the order and cancel signatures are the authority there. See [Authentication model](../concepts/authentication-model.md).
+A `SIGN-IN-WITH-X` header proves you control an address. You need one for file uploads, batches, the prepaid balance and every provider write. Posting and cancelling jobs need none: the order and cancel signatures are the authority there. See [Authentication model](../concepts/authentication-model.md).
 
-## 1. Get a nonce
+There is no handshake. You build an EIP-4361 message, sign it with `personal_sign`, and send the fields and the signature as one header on every request until it expires.
 
-```sh
-curl -s "$VORQ/auth/nonce?address=$ADDR"
-```
+## 1. Build the message
 
-```json
-{ "nonce": "3f9c0e1d2a4b5c6d7e8f901a2b3c4d5e", "expires_at": 1786000000, "chain_id": 8453 }
-```
-
-The nonce is single-use and expires after 300 seconds. Use the returned `chain_id` in the next step.
-
-## 2. Sign `VorqSession`
-
-Sign this EIP-712 message with the wallet whose address you passed:
-
-| | |
-| --- | --- |
-| Domain | `{ "name": "VORQ Session", "version": "1", "chainId": <chain_id> }`, no `verifyingContract` |
-| Type | `VorqSession(address address,string nonce)` |
-| Message | `{ "address": <your address>, "nonce": <nonce> }` |
-
-With `cast`, write the typed data to `session.json` as in the [Quickstart](../quickstart.md#6-open-a-session) and run:
+The fields, for a 5-minute header against `api.vorq.co` (`CHAIN_ID` from `GET /evm/chain`):
 
 ```sh
-export SESSION_SIG=$(cast wallet sign --data --from-file session.json --private-key "$KEY")
+export DOMAIN=api.vorq.co
+export NONCE=$(openssl rand -hex 8)
+read ISSUED EXPIRES < <(jq -rn '(now|floor) as $t
+  | [($t|todate), ($t+300|todate)] | map(sub("Z$"; ".000Z")) | join(" ")')
 ```
 
-## 3. Exchange it for a token
+The message text, exactly as EIP-4361 lays it out. `ADDR` must be checksummed, as `cast wallet address` prints it. With no statement there are two blank lines before `URI:`:
 
 ```sh
-curl -s -X POST "$VORQ/auth/session" \
-  -H 'content-type: application/json' \
-  -d "{\"address\":\"$ADDR\",\"nonce\":\"$NONCE\",\"signature\":\"$SESSION_SIG\",\"role\":\"client\"}"
+export MSG="$DOMAIN wants you to sign in with your Ethereum account:
+$ADDR
+
+
+URI: https://$DOMAIN
+Version: 1
+Chain ID: $CHAIN_ID
+Nonce: $NONCE
+Issued At: $ISSUED
+Expiration Time: $EXPIRES"
 ```
 
-```json
-{ "token": "vorq_sess_8c1f…", "expires_at": 1786086400 }
-```
+In TypeScript, viem's `createSiweMessage` from `viem/siwe` builds the same text from the same fields.
 
-For a provider wallet, send `"role": "provider"`. The wallet must be registered in the `ProviderRegistry`, and the answer then carries its `provider_id`:
-
-```json
-{ "token": "vorq_sess_…", "expires_at": 1786086400, "provider_id": 7 }
-```
-
-## 4. Send the token
+## 2. Sign it
 
 ```sh
-curl -s "$VORQ/v1/batches" -H "authorization: Bearer $TOKEN"
+export SIG=$(cast wallet sign "$MSG" --private-key "$KEY")
 ```
 
-A token lasts 24 hours. When a request answers `401` with `code: "invalid_session"`, run the handshake again.
+Any EIP-191 `personal_sign` works, including a browser wallet's and a smart-contract wallet's.
+
+## 3. Build the header
+
+```sh
+export SIWX=$(jq -cn --arg d "$DOMAIN" --arg a "$ADDR" --arg c "eip155:$CHAIN_ID" \
+  --arg n "$NONCE" --arg i "$ISSUED" --arg e "$EXPIRES" --arg s "$SIG" \
+  '{domain:$d, address:$a, uri:("https://"+$d), version:"1", chainId:$c, type:"eip191",
+    nonce:$n, issuedAt:$i, expirationTime:$e, signature:$s}' | base64 | tr -d '\n')
+```
+
+## 4. Send it
+
+```sh
+curl -s "$VORQ/v1/batches" -H "sign-in-with-x: $SIWX"
+```
+
+The same header works on every gated request until `expirationTime`. Sign a new one shortly before then. A `401` with `code: "invalid_sign_in"` names the field at fault in `param`.
+
+## Providers
+
+A provider signs in with its operator key, the same way. The poll, `GET /evm/jobs?free=N`, needs the operator to be registered in the `ProviderRegistry`; find your id with the public `GET /evm/providers?operator=$ADDR`.
 
 ## Troubleshooting
 
 | Answer | Fix |
 | --- | --- |
-| `400`, `param: "nonce"` | The nonce is unknown, expired or already used. Request a new one. |
-| `401 invalid_signature` | The signature is malformed, was not made by `address`, or used a different domain. Check `chainId` and that `address` is the one the nonce was issued to. |
-| `403 not_registered` | `role: "provider"` for a wallet with no registry id. Register the provider first, or use `role: "client"`. |
+| `401`, `param: "domain"` | `domain` is not one this coordinator lists. Use the host you are calling. |
+| `401`, `param: "uri"` | The host of `uri` is not `domain`. |
+| `401`, `param: "chainId"` | Use `eip155:<chain_id>` from `GET /evm/chain`. |
+| `401`, `param: "issuedAt"` or `"expirationTime"` | The header expired, starts in the future, lives over an hour, or a time is not `YYYY-MM-DDTHH:mm:ss.sssZ`. Sign a new one. |
+| `401`, `param: "signature"` | The text you signed differs from the one the fields describe, or another key signed it. Compare with `vectors/siwx-v1.json`. |
+| `403 not_registered` | The poll from an address with no registry id. Register the provider first. |
 
 Full details: [Auth API reference](../reference/auth-api.md).

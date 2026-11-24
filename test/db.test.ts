@@ -1,6 +1,5 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { beforeAll, afterAll, describe, expect, it } from "vitest";
-import { readSession, sweepExpired, TTL_TABLES } from "../src/api/sessions.js";
 import { dropDerived, openDb, PRESERVED, PRUNED, SCHEMA_LOCK_KEY, type Db } from "../src/db/db.js";
 
 /**
@@ -58,7 +57,8 @@ const TABLES = [
   "job_leases",
   "jobs",
   "models",
-  "nonces",
+  // `JobRegistry.exitAt` for owners whose exit is pending. Droppable — chain-derived.
+  "owner_exits",
   // The object-store name book (R73): `cid → s3_key`, written at mint time
   // because a store-minted CID carries no key to re-derive.
   "pins",
@@ -72,7 +72,6 @@ const TABLES = [
   "quotes_live",
   // Which migrations have run. Droppable — dropping it replays every one.
   "schema_migrations",
-  "sessions",
 ];
 
 const UINT128_MAX = "340282366920938463463374607431768211455";
@@ -702,148 +701,12 @@ describe.skipIf(!TEST_DATABASE_URL)("db", () => {
     });
   });
 
-  describe("sessions", () => {
-    beforeAll(async () => {
-      await db.migrate();
-      await db.query("DELETE FROM sessions");
-    });
-
-    it("carries an optional provider_id, null for a client session", async () => {
-      // R14: the role is resolved at handshake; a client session has no provider.
-      await db.query(
-        "INSERT INTO sessions (token, address, role, expires_at) VALUES ($1, $2, 'client', now())",
-        ["vorq_sess_client", bytes(0x11, 20)],
-      );
-      await db.query(
-        "INSERT INTO sessions (token, address, role, provider_id, expires_at) " +
-          "VALUES ($1, $2, 'provider', 9, now())",
-        ["vorq_sess_provider", bytes(0x22, 20)],
-      );
-
-      const { rows } = await db.query<{ token: string; provider_id: bigint | null }>(
-        "SELECT token, provider_id FROM sessions ORDER BY token",
-      );
-
-      expect(rows).toEqual([
-        { token: "vorq_sess_client", provider_id: null },
-        { token: "vorq_sess_provider", provider_id: 9n },
-      ]);
-    });
-  });
-
-  /**
-   * **The session TTL's two edges, made observable (R78).**
-   *
-   * `readSession` asks `expires_at > now()` and the sweep asks
-   * `expires_at <= now()`. Both operators survived the review's flip because a
-   * wall clock cannot be sat on: a row written with `expires_at = now()` is
-   * already in the past by the time a second statement reads it, so the equality
-   * case never occurs and both spellings agree.
-   *
-   * Postgres makes it observable anyway: `now()` is **transaction_timestamp**,
-   * constant for the life of a transaction. Running the insert and the read
-   * inside one transaction puts the row exactly on the boundary, deterministically
-   * — no retries, no sleeping, no clock arithmetic. A session expiring at exactly
-   * `now` is **expired**: `>` is the right operator, and `>=` would keep a token
-   * alive for a second past its stated life.
-   */
-  describe("the session TTL edges, frozen on one transaction clock (R78)", () => {
+  describe("every expires_at column is accounted for", () => {
     beforeAll(async () => {
       await db.migrate();
     });
 
-    /** A `Db` whose every statement runs inside `tx`, so `now()` does not move. */
-    const frozen = (tx: { query: Db["query"] }): Db =>
-      ({
-        query: tx.query.bind(tx),
-        tx: () => Promise.reject(new Error("already in a transaction")),
-        migrate: () => Promise.reject(new Error("no migration expected")),
-        close: async () => undefined,
-      }) as unknown as Db;
-
-    it("reads a session expiring at exactly now as absent, and one a second later as live", async () => {
-      await db.tx(async (tx) => {
-        await tx.query(
-          "INSERT INTO sessions (token, address, role, expires_at) VALUES ($1, $2, 'client', now())",
-          ["vorq_sess_at_the_edge", bytes(0x31, 20)],
-        );
-        await tx.query(
-          "INSERT INTO sessions (token, address, role, expires_at) " +
-            "VALUES ($1, $2, 'client', now() + interval '1 second')",
-          ["vorq_sess_one_past_it", bytes(0x32, 20)],
-        );
-
-        // `expires_at > now()` — flipped to `>=`, the first of these reads live.
-        expect(await readSession(frozen(tx), "vorq_sess_at_the_edge")).toBeNull();
-        expect(await readSession(frozen(tx), "vorq_sess_one_past_it")).not.toBeNull();
-      });
-      await db.query("DELETE FROM sessions");
-    });
-
-    it("sweeps a row expiring at exactly now, and leaves the one a second later", async () => {
-      await db.tx(async (tx) => {
-        await tx.query(
-          "INSERT INTO sessions (token, address, role, expires_at) VALUES ($1, $2, 'client', now())",
-          ["vorq_sess_sweep_edge", bytes(0x33, 20)],
-        );
-        await tx.query(
-          "INSERT INTO nonces (nonce, address, expires_at) VALUES ($1, $2, now())",
-          ["nonce_at_the_edge", bytes(0x33, 20)],
-        );
-        await tx.query(
-          "INSERT INTO sessions (token, address, role, expires_at) " +
-            "VALUES ($1, $2, 'client', now() + interval '1 second')",
-          ["vorq_sess_survives", bytes(0x34, 20)],
-        );
-
-        // `expires_at <= now()` — flipped to `<`, an expired row survives every
-        // sweep for as long as the node runs, which is the residency the whole
-        // mechanism exists to bound.
-        expect(await sweepExpired(frozen(tx))).toEqual({ sessions: 1, nonces: 1 });
-
-        const { rows } = await tx.query<{ token: string }>("SELECT token FROM sessions");
-        expect(rows.map((row) => row.token)).toEqual(["vorq_sess_survives"]);
-      });
-      await db.query("DELETE FROM sessions");
-    });
-  });
-
-  /**
-   * **R68, hung on the list rather than on the two tables it was applied to.**
-   *
-   * `nonces` got a per-address cap and both indexes; `sessions` — the same
-   * module, the same sweep, the same predicate — got none of them, and nobody
-   * noticed for a whole plan because the two facts were never written in one
-   * place. They are now: `TTL_TABLES` in `api/sessions.ts` drives the sweep, and
-   * these three assertions read the live catalogue and `0001_init.sql` so that a
-   * third TTL table cannot be added with the same half-fix.
-   *
-   * Deleting either `CREATE INDEX` line for either table turns this red, and so
-   * does adding a table with an `expires_at` column without registering it.
-   */
-  describe("every TTL table is indexed for its own sweep (R68)", () => {
-    beforeAll(async () => {
-      await db.migrate();
-    });
-
-    it.each([...TTL_TABLES])("indexes %s on address and on expires_at", async (table) => {
-      const { rows } = await db.query<{ indexdef: string }>(
-        "SELECT indexdef FROM pg_indexes WHERE schemaname = $1 AND tablename = $2",
-        [TEST_SCHEMA, table],
-      );
-      const definitions = rows.map((row) => row.indexdef).join("\n");
-
-      // The per-address `DELETE` inside `capPerAddress`, which scans the whole
-      // table without this — twice, counting the subquery.
-      expect(definitions).toMatch(new RegExp(`ON ${TEST_SCHEMA}\\.${table} USING btree \\(address\\)`));
-      // The hourly sweep's own predicate. This is what makes residency the sweep
-      // interval rather than an unbounded accumulation.
-      expect(definitions).toMatch(
-        new RegExp(`ON ${TEST_SCHEMA}\\.${table} USING btree \\(expires_at\\)`),
-      );
-    });
-
-    it("has no TTL table outside the list that drives the sweep", async () => {
+    it("has no expires_at column nobody sweeps or names", async () => {
       // Every table carrying `expires_at` **as a TTL** is a table something
       // sweeps. `jobs.expires_at` is the chain's own field on a chain-derived
       // row, swept by nothing and deleted by nothing, so it is named here rather
@@ -861,20 +724,9 @@ describe.skipIf(!TEST_DATABASE_URL)("db", () => {
       const withExpiry = rows.map((row) => row.table_name).sort();
 
       // `job_leases.expires_at` is a lease deadline, pruned by the next provider
-      // poll; it is not in `TTL_TABLES` because the open book bounds it (no
-      // caller can grow it past that) and `capPerAddress` assumes an
-      // `address` column it does not have. `files.expires_at` *is* a residency
-      // TTL, and it is swept — by `startFileSweep`, which also removes the
-      // object behind the row and so cannot be `sweepExpired`'s fifth table;
-      // `files` has an `owner`, not an `address`, so `capPerAddress` does not
-      // reach it either.
-      expect(withExpiry).toEqual([
-        "batches",
-        "files",
-        "job_leases",
-        "jobs",
-        ...[...TTL_TABLES].sort(),
-      ]);
+      // poll, and bounded by the open book. `files.expires_at` *is* a residency
+      // TTL, swept by `startFileSweep`, which also removes the object behind it.
+      expect(withExpiry).toEqual(["batches", "files", "job_leases", "jobs"]);
     });
   });
 

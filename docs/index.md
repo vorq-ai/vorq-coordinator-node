@@ -20,7 +20,7 @@ The [Python](/docs/python) and [JavaScript](/docs/js) SDKs and the [provider dae
 
 ## Next steps
 
-- [Quickstart](./quickstart.md): read the deployment, sign an order, get a price quote and open a session with `curl`.
+- [Quickstart](./quickstart.md): read the deployment, sign an order, get a price quote and sign in with `curl`.
 - Guides: [authenticate with a wallet](./guides/authenticate-with-a-wallet.md), [submit a job](./guides/submit-a-job.md), [run a batch](./guides/run-a-batch.md), [claim and settle jobs](./guides/claim-and-settle-jobs.md), [self-host the coordinator](./guides/self-host-the-coordinator.md).
 - Concepts: [job lifecycle](./concepts/job-lifecycle.md), [authentication model](./concepts/authentication-model.md), [payloads and file retention](./concepts/payloads-and-file-retention.md), [escrow and key release](./concepts/escrow-and-key-release.md), [indexing and readiness](./concepts/indexing-and-readiness.md).
 - Reference: [client API](./reference/client-api.md), [provider API](./reference/provider-api.md), [errors](./reference/errors.md), [configuration](./reference/configuration.md).

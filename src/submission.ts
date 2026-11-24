@@ -1,5 +1,5 @@
 import { Type, type Static } from "typebox";
-import { getAddress, verifyTypedData, type Hex } from "viem";
+import { getAddress, type Hex } from "viem";
 import type { Address } from "./config.js";
 import { jobIdOf, type Terms } from "./orders.js";
 import { ApiError, badRequest } from "./api/errors.js";
@@ -9,8 +9,8 @@ import {
   Base64,
   Cid,
   Hex32,
+  OwnerSig,
   SafeUint,
-  Sig65,
   Uint32,
   Usd,
 } from "./api/schemas/common.js";
@@ -60,7 +60,10 @@ export const Submission = Type.Object(
     units_out: Uint32(),
     designated: Uint32({ description: "A provider id, or 0 for an open order." }),
     expires_at: SafeUint({ description: "Unix seconds, in (now, now + 86400]." }),
-    signature: Sig65({ description: "EIP-712 `Order` over the JobRegistry's v2 domain." }),
+    signature: OwnerSig({
+      description:
+        "EIP-712 `Order` over the JobRegistry's v2 domain: 65 bytes from a key, or the owner's ERC-1271 signature.",
+    }),
     // No decoded cap: the door's `bodyLimit` is the whole bound, and a second cap
     // would refuse a payload the door had already read and parsed.
     container: Type.Optional(Base64(undefined, { description: "The sealed container, base64." })),
@@ -164,26 +167,6 @@ export function parseContent(body: Submission): Content | null {
   if (body.container !== undefined) return { kind: "inline", bytes: Buffer.from(body.container, "base64") };
   if (body.container_cid !== undefined) return { kind: "cid", cid: body.container_cid };
   return null;
-}
-
-/** Does `signature` recover to `address` over this typed data? Never throws. */
-export async function recovers(
-  typedData: { domain: unknown; types: unknown; primaryType: string; message: unknown },
-  address: Address,
-  signature: Hex,
-): Promise<boolean> {
-  try {
-    return await verifyTypedData({
-      ...typedData,
-      address,
-      signature,
-    } as unknown as Parameters<typeof verifyTypedData>[0]);
-  } catch {
-    // A malformed signature is a `false`, not a 500: `verifyTypedData` throws
-    // for some malformed inputs and answers `false` for others, and the caller
-    // cannot be made to care which.
-    return false;
-  }
 }
 
 /** Re-exported so a door can name the type it throws without importing two modules. */

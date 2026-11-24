@@ -1,6 +1,5 @@
 import * as Sentry from "@sentry/node";
 import { buildApp } from "./api/app.js";
-import { startSweep } from "./api/sessions.js";
 import { startPublisher } from "./asks/publisher.js";
 import { BATCH_WORKER_INTERVAL_MS, startBatchWorker } from "./batches/worker.js";
 import { pinnerFor } from "./pin/pinner.js";
@@ -16,6 +15,7 @@ import { StaticKeyManager } from "./escrow/static-keys.js";
 import { startPayoutKeeper } from "./keepers/payouts.js";
 import { startReclaimKeeper } from "./keepers/reclaim.js";
 import { startRelayerBalanceWatch } from "./keepers/relayer-balance.js";
+import { startWithdrawKeeper } from "./keepers/withdrawals.js";
 import type { KeyEpochStart } from "./escrow/release.js";
 import { startIndexer } from "./index/indexer.js";
 import { assertDomains } from "./orders.js";
@@ -281,16 +281,6 @@ async function main(): Promise<void> {
     app.log.error({ err: error, providerId }, "ask republication failed"),
   ).catch((error: unknown) => app.log.error({ err: error }, "ask publisher sweep failed"));
 
-  // Housekeeping: expired `sessions` and `nonces` rows, hourly.
-  //
-  // Both tables are TTL state and neither is derived from the chain, so nothing
-  // else will ever remove a row from them — an expired session is invisible to
-  // every reader (`readSession` filters on `expires_at`) and would otherwise sit
-  // there forever. `GET /auth/nonce` needs no credential, which makes `nonces`
-  // the one table an unauthenticated caller can grow; the per-address cap in
-  // `issueNonce` bounds one caller and this bounds the rest.
-  const sweep = startSweep(db, (error) => app.log.error({ err: error }, "sweep failed"));
-
   const pinner = pinnerFor(config, db);
 
   /**
@@ -333,7 +323,7 @@ async function main(): Promise<void> {
   );
 
   /**
-   * The `reclaim` keeper — one of the two automatic on-chain writes this node makes.
+   * The `reclaim` keeper — one of the automatic on-chain writes this node makes.
    *
    * It has no privilege: it uses the relayer wallet, which has no standing in
    * either registry, and `reclaim` takes no signature at all. Anyone with a
@@ -369,6 +359,16 @@ async function main(): Promise<void> {
   void payoutKeeper.tick().catch((error: unknown) => onPayoutError(error, ""));
 
   /**
+   * The withdraw keeper: every minute, `withdraw(owner)` for each owner whose
+   * requested exit is due by the chain's clock. Unprivileged like the others —
+   * the call is permissionless and pays the owner alone. First pass at boot.
+   */
+  const onWithdrawError = (error: unknown, owner: string, retryInMs?: number) =>
+    app.log.error({ err: error, owner, retryInMs }, "withdraw keeper pass failed");
+  const withdrawKeeper = startWithdrawKeeper({ db, config, chain }, onWithdrawError);
+  void withdrawKeeper.tick().catch((error: unknown) => onWithdrawError(error, ""));
+
+  /**
    * The relayer's gas balance, reported while it is low and before it is empty.
    * An empty one is reported from the error handler, on the send that hit it.
    * The first read runs at boot, so a node started on a low wallet says so at once.
@@ -396,11 +396,11 @@ async function main(): Promise<void> {
   const shutdown = (signal: string): Promise<void> =>
     (closing ??= (async () => {
       app.log.info({ signal }, "shutting down");
-      sweep.stop();
       fileSweep.stop();
       batchWorker.stop();
       reclaimKeeper.stop();
       payoutKeeper.stop();
+      withdrawKeeper.stop();
       relayerBalance.stop();
       if (escrowSweep !== null) clearInterval(escrowSweep);
       if (escrowRotate !== null) clearInterval(escrowRotate);

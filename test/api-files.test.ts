@@ -9,11 +9,11 @@ import {
 } from "../src/api/routes/files.js";
 import { commitmentOf, MIN_CONTAINER_BYTES } from "../src/container.js";
 import { openDb, type Db } from "../src/db/db.js";
-import { createSession } from "../src/api/sessions.js";
 import type { Indexer, IndexerStatus } from "../src/index/indexer.js";
 import { startStubStore, type StubStore } from "./support/stub-store.js";
 import { BOUNDARY, multipart } from "./support/multipart.js";
-import { testConfig } from "./support/stub-chain.js";
+import { bytesOf, encodeSignIn, OTHER, SIGNER, signInPayload } from "./support/siwx.js";
+import { ADDRESSES, testConfig } from "./support/stub-chain.js";
 
 /**
  * `/v1/files` — the upload door, and the one place Q26 is answered.
@@ -41,8 +41,8 @@ import { testConfig } from "./support/stub-chain.js";
 const TEST_DATABASE_URL = process.env.TEST_DATABASE_URL;
 const TEST_SCHEMA = "vorq_files_test";
 
-const OWNER = Buffer.alloc(20, 0xa1);
-const STRANGER = Buffer.alloc(20, 0xb2);
+const OWNER = bytesOf(SIGNER);
+const STRANGER = bytesOf(OTHER);
 
 function stubIndexer(): Indexer {
   const status = async (): Promise<IndexerStatus> => ({
@@ -101,7 +101,7 @@ describe.skipIf(!TEST_DATABASE_URL)("/v1/files", () => {
       method: "POST",
       url: "/v1/files",
       headers: {
-        authorization: `Bearer ${bearer}`,
+        "sign-in-with-x": bearer,
         "content-type": `multipart/form-data; boundary=${BOUNDARY}`,
       },
       payload: body,
@@ -162,11 +162,11 @@ describe.skipIf(!TEST_DATABASE_URL)("/v1/files", () => {
   });
 
   beforeEach(async () => {
-    for (const table of ["files", "sessions", "pins"]) await db.query(`DELETE FROM ${table}`);
+    for (const table of ["files", "pins"]) await db.query(`DELETE FROM ${table}`);
     store.objects.clear();
     store.uploads.clear();
-    token = (await createSession(db, OWNER, "client", null)).token;
-    strangerToken = (await createSession(db, STRANGER, "client", null)).token;
+    token = encodeSignIn(await signInPayload(SIGNER, { chainId: ADDRESSES.chainId }));
+    strangerToken = encodeSignIn(await signInPayload(OTHER, { chainId: ADDRESSES.chainId }));
   });
 
   // -------------------------------------------------------------------------
@@ -189,7 +189,7 @@ describe.skipIf(!TEST_DATABASE_URL)("/v1/files", () => {
     expect(typeof body.expires_at).toBe("number");
   });
 
-  it("refuses an upload with no session", async () => {
+  it("refuses an upload with no valid sign-in", async () => {
     const response = await upload(
       multipart([
         { name: "purpose", value: "batch" },
@@ -275,7 +275,7 @@ describe.skipIf(!TEST_DATABASE_URL)("/v1/files", () => {
       method: "POST",
       url: "/v1/files",
       headers: {
-        authorization: `Bearer ${token}`,
+        "sign-in-with-x": token,
         "content-type": `multipart/form-data; boundary=${BOUNDARY}`,
       },
       payload: multipart(parts),
@@ -320,7 +320,7 @@ describe.skipIf(!TEST_DATABASE_URL)("/v1/files", () => {
     const back = await smallApp.inject({
       method: "GET",
       url: `/v1/files/${created.id}/content`,
-      headers: { authorization: `Bearer ${token}` },
+      headers: { "sign-in-with-x": token },
     });
     expect(back.rawPayload.toString("utf8")).toBe(content);
   });
@@ -570,7 +570,7 @@ describe.skipIf(!TEST_DATABASE_URL)("/v1/files", () => {
     const response = await app.inject({
       method: "GET",
       url: `/v1/files/${id}/content`,
-      headers: { authorization: `Bearer ${token}` },
+      headers: { "sign-in-with-x": token },
     });
     expect(response.statusCode).toBe(200);
     expect(response.rawPayload.toString("utf8")).toBe(content);
@@ -584,7 +584,7 @@ describe.skipIf(!TEST_DATABASE_URL)("/v1/files", () => {
     const response = await app.inject({
       method: "GET",
       url: `/v1/files/${id}/content`,
-      headers: { authorization: `Bearer ${token}` },
+      headers: { "sign-in-with-x": token },
     });
     expect(response.headers["content-type"]).toContain("application/jsonl");
     expect(response.rawPayload.toString("utf8").startsWith('{"custom_id"')).toBe(true);
@@ -597,7 +597,7 @@ describe.skipIf(!TEST_DATABASE_URL)("/v1/files", () => {
     const response = await app.inject({
       method: "GET",
       url: `/v1/files/${id}/content`,
-      headers: { authorization: `Bearer ${token}` },
+      headers: { "sign-in-with-x": token },
     });
     expect(response.headers["content-type"]).toContain("application/octet-stream");
     expect(response.rawPayload).toEqual(bytes);
@@ -608,7 +608,7 @@ describe.skipIf(!TEST_DATABASE_URL)("/v1/files", () => {
     const response = await app.inject({
       method: "GET",
       url: `/v1/files/${created.id}`,
-      headers: { authorization: `Bearer ${token}` },
+      headers: { "sign-in-with-x": token },
     });
     expect(response.statusCode).toBe(200);
     expect(response.json()).toMatchObject({ id: created.id, object: "file", purpose: "batch" });
@@ -622,7 +622,7 @@ describe.skipIf(!TEST_DATABASE_URL)("/v1/files", () => {
       const response = await app.inject({
         method: "GET",
         url,
-        headers: { authorization: `Bearer ${strangerToken}` },
+        headers: { "sign-in-with-x": strangerToken },
       });
       expect(response.statusCode).toBe(404);
     }
@@ -632,12 +632,12 @@ describe.skipIf(!TEST_DATABASE_URL)("/v1/files", () => {
     const response = await app.inject({
       method: "GET",
       url: "/v1/files/file-000000000000000000000000",
-      headers: { authorization: `Bearer ${token}` },
+      headers: { "sign-in-with-x": token },
     });
     expect(response.statusCode).toBe(404);
   });
 
-  it("refuses a download with no session", async () => {
+  it("refuses a download with no sign-in", async () => {
     const id = (await uploadBatch(jsonl(1))).json().id;
     const response = await app.inject({ method: "GET", url: `/v1/files/${id}/content` });
     expect(response.statusCode).toBe(401);

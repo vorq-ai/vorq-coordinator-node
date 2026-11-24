@@ -2,15 +2,17 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { MAX_BLOB_BYTES } from "../src/api/routes/files.js";
+import { createSiweMessage } from "viem/siwe";
 import { DEV_ONLY_NUMERIC, loadConfig } from "../src/config.js";
 
 const ADDRESSES_FIXTURE = fileURLToPath(new URL("./fixtures/addresses.json", import.meta.url));
 
-/** The three variables that were always required; everything else falls back. */
+/** The variables that are always required, the store aside; everything else falls back. */
 const core = {
   DATABASE_URL: "postgres://vorq:vorq@localhost:5433/vorq",
   RELAYER_KEY: `0x${"11".repeat(32)}`,
   ADDRESSES_FILE: ADDRESSES_FIXTURE,
+  SIWX_DOMAINS: "api.vorq.test",
 };
 
 /**
@@ -120,9 +122,9 @@ describe("loadConfig defaults", () => {
     );
   });
 
-  it("limits relayed deposits and withdrawals by default, and never not at all", () => {
-    // Its own knob, not JOB_RATE_LIMIT's: a withdrawal carries no fee, so an
-    // unlimited default lets a dust balance spend the relayer's gas.
+  it("limits relayed deposits by default, and never not at all", () => {
+    // Its own knob, not JOB_RATE_LIMIT's: each deposit is a transaction the
+    // relayer pays for.
     expect(loadConfig(required).moneyRateLimit).toBe(24);
     expect(loadConfig({ ...required, JOB_RATE_LIMIT: "5" }).moneyRateLimit).toBe(24);
     expect(loadConfig({ ...required, MONEY_RATE_LIMIT: "3" }).moneyRateLimit).toBe(3);
@@ -531,6 +533,69 @@ describe("ESCROW_MODE=static", () => {
  * as though it had never been configured. Refusing at boot is the only place
  * that failure is visible to the person who caused it.
  */
+/**
+ * `SIWX_DOMAINS` — the domains a `SIGN-IN-WITH-X` header may name. Required, and
+ * every entry must be one viem's EIP-4361 builder can name, or nobody could ever
+ * sign in to it.
+ */
+describe("SIWX_DOMAINS", () => {
+  it("is required", () => {
+    const { SIWX_DOMAINS: _, ...rest } = required;
+    expect(() => loadConfig(rest)).toThrow(/SIWX_DOMAINS is required/);
+    expect(() => loadConfig({ ...rest, SIWX_DOMAINS: " , " })).toThrow(/SIWX_DOMAINS is required/);
+  });
+
+  it("parses a comma-separated list, trimming and dropping the empties", () => {
+    const cfg = loadConfig({
+      ...required,
+      SIWX_DOMAINS: "api.vorq.co, coordinator.railway.internal:8402, vorq.co, 127.0.0.1:8412, localhost:3000, ",
+    });
+    expect(cfg.siwxDomains).toEqual([
+      "api.vorq.co",
+      "coordinator.railway.internal:8402",
+      "vorq.co",
+      "127.0.0.1:8412",
+      "localhost:3000",
+    ]);
+  });
+
+  it.each([
+    ["a single-label host", "recorder:8402"],
+    ["a scheme", "https://api.vorq.co"],
+    ["a path", "api.vorq.co/v1"],
+    ["upper case", "API.vorq.co"],
+    ["a default port", "api.vorq.co:443"],
+  ])("refuses %s", (_, domain) => {
+    expect(() => loadConfig({ ...required, SIWX_DOMAINS: domain })).toThrow(
+      new RegExp(`SIWX_DOMAINS entry "${domain.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}" is not a sign-in domain`),
+    );
+  });
+
+  it("agrees with viem's own domain rule on every case above", () => {
+    const names = (domain: string): boolean => {
+      try {
+        createSiweMessage({
+          address: "0x0000000000000000000000000000000000000000",
+          chainId: 8453,
+          domain,
+          nonce: "abcdef0123456789",
+          uri: "https://api.vorq.co",
+          version: "1",
+        });
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    for (const domain of ["api.vorq.co", "coordinator.railway.internal:8402", "127.0.0.1:8412", "localhost:3000"]) {
+      expect(names(domain)).toBe(true);
+    }
+    for (const domain of ["recorder:8402", "coordinator", "api.vorq.co/v1"]) {
+      expect(names(domain)).toBe(false);
+    }
+  });
+});
+
 describe("CORS_ORIGINS", () => {
   it("defaults to no origins, so a deployment is browser-reachable only on purpose", () => {
     expect(loadConfig(required).corsOrigins).toEqual([]);

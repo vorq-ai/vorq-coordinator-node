@@ -46,8 +46,7 @@ export const SCHEMA_LOCK_KEY = 0x564f5251_5343484dn;
  * caller's batch, which no chain log says; `quotes_live` holds signed
  * snapshots providers pushed and will not push again on demand; and
  * `provider_names` holds the display names an operator set by hand. Everything in
- * `DROPPABLE` is either a pure function of the chain, costs a caller one
- * handshake to re-obtain, or is advisory and regenerated within one provider
+ * `DROPPABLE` is either a pure function of the chain or advisory and regenerated within one provider
  * poll.
  *
  * `jobs` is in neither list: it is {@link PRUNED}. An order nobody has claimed
@@ -65,10 +64,7 @@ export const DROPPABLE: readonly string[] = [
   "models",
   "allowlist",
   "asks_chain",
-  // Not chain-derived, but cheap: a dropped session or nonce costs its holder one
-  // `GET /auth/nonce` and one signature, and both are swept on a timer anyway.
-  "sessions",
-  "nonces",
+  "owner_exits",
   // Advisory matcher state, not chain-derived and free to re-earn: both are
   // rewritten by the next provider poll. Chain state is the authority either
   // table only anticipates.

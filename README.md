@@ -8,7 +8,7 @@ Clients post signed, sealed orders; providers poll, claim and settle them with s
 
 - Job book, providers, model catalog and published asks, indexed from chain events into Postgres
 - Two-step order flow: `402` quote, then submit with the sealed payload; the provider's claim puts the order on chain
-- Prepaid client balances: gasless EIP-3009 deposits and signed withdrawals, relayed
+- Prepaid client balances: gasless EIP-3009 deposits, relayed; full-balance withdrawals paid out 24 h after the owner requests them
 - Provider, relayer and treasury payouts on a schedule
 - Gasless provider operations: claim, settle, fail, identity and capacity updates
 - Provider matching with poll-based job leases and ranked candidates
@@ -28,6 +28,7 @@ ADDRESSES_FILE=./addresses.json \
 DATABASE_URL=postgres://vorq:vorq@localhost:5433/vorq \
 RPC_URL=https://rpc.example.com \
 RELAYER_KEY=0x… \
+SIWX_DOMAINS=api.example.com \
 PIN_S3_ENDPOINT=… PIN_S3_KEY=… PIN_S3_SECRET=… PIN_S3_BUCKET=… \
 npm start
 ```
@@ -38,7 +39,7 @@ The server listens on port `8402`. `GET /readyz` returns `200` once the index ha
 
 Full documentation is at **https://docs.vorq.co/docs/coordinator**, built from [`docs/`](docs/index.md):
 
-- [Quickstart](docs/quickstart.md): read the deployment, get a quote and open a session with `curl`
+- [Quickstart](docs/quickstart.md): read the deployment, get a quote and sign in with `curl`
 - [Self-host the coordinator](docs/guides/self-host-the-coordinator.md)
 - [Client API](docs/reference/client-api.md) (`/v1/*`) and [Provider API](docs/reference/provider-api.md) (`/evm/*`)
 - [Errors](docs/reference/errors.md) and [Configuration](docs/reference/configuration.md)

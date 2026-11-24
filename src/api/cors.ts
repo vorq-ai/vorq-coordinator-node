@@ -93,7 +93,7 @@ export const EXPOSED_HEADERS = [
  * whichever scope it was registered in, and answers `OPTIONS /healthz` too. What
  * is encapsulated is the pair of hooks that stamp the headers, and those would
  * then never run for anything outside the gate — `/healthz`, `/readyz`, and the
- * session, relay, ops, post, file, ask and escrow doors registered on the root
+ * relay, ops, post, file, ask and escrow doors registered on the root
  * instance, every one of which a browser calls. Only a *simple* request to an
  * ungated route reveals it, which is what `test/api-cors.test.ts`'s first test
  * asserts.
@@ -142,8 +142,8 @@ export function registerCors(app: FastifyInstance, config: Config): void {
     // and never a reflection of whatever arrived — an allowlist that echoes its
     // input is not an allowlist.
     origin: [...config.corsOrigins],
-    // The session token is an `Authorization: Bearer vorq_sess_…` header the
-    // client sets itself (`./deps.ts`, `requireSession`) and no cookie is used
+    // The sign-in is a `SIGN-IN-WITH-X` header the client sets itself
+    // (`./siwx.ts`) and no cookie is used
     // anywhere in this node, so credentialed mode buys nothing — and it would
     // foreclose the wildcard a future public read surface might want. Turning it
     // on is a materially different security posture and needs its own review.
@@ -151,11 +151,11 @@ export function registerCors(app: FastifyInstance, config: Config): void {
     // Every method this API actually serves. `HEAD` because Fastify derives one
     // from each `GET`; `OPTIONS` is the plugin's own and needs no listing.
     methods: ["GET", "HEAD", "POST", "PUT"],
-    // `authorization` for the session token, `content-type` for both the JSON
+    // `sign-in-with-x` for the sign-in, `content-type` for both the JSON
     // bodies and the `multipart/form-data` of `POST /v1/files`. Listed rather
     // than reflected from `Access-Control-Request-Headers`, so what this node
     // accepts is a statement and not an echo.
-    allowedHeaders: ["authorization", "content-type"],
+    allowedHeaders: ["sign-in-with-x", "content-type"],
     exposedHeaders: [...EXPOSED_HEADERS],
     // Ten minutes of preflight cache. Chrome caps it at 7200 s and Firefox at
     // 86400 s, so this is well inside both, and short enough that an allowlist

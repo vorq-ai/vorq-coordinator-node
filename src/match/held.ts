@@ -164,7 +164,7 @@ export async function dropLease(db: Queryable, jobId: Hex, providerId: bigint): 
 export type CancelOutcome =
   /** The order is ended in its row. Nothing was relayed: it was never on chain. */
   | "cancelled"
-  /** The signature does not recover to the order's owner. */
+  /** The signature is not the order's owner's (`verifyOwnerSig`). */
   | "not_owner"
   /** No order under this id. */
   | "unknown"
@@ -177,6 +177,11 @@ export type CancelOutcome =
  * Cancels an open order in its row. **Nothing is relayed**: an unclaimed order
  * exists only here, and the claim relay builds `claim` from this row, so ending
  * the row is the whole cancellation.
+ *
+ * The signature is checked before the row is locked: `signedBy` reads the
+ * chain (an owner's code, a wallet's ERC-1271), and a lock held across it would
+ * stall every claim of this order on an RPC round trip. The owner needs no
+ * re-check under the lock — `jobId = keccak(owner‖c)` fixes it.
  *
  * The row is locked before the lease is looked for. The lease step and the
  * claim relay ({@link takeForClaim}) lock the rows they take, so a claim either
@@ -191,14 +196,17 @@ export async function cancelHeld(
   onChain: () => Promise<boolean>,
 ): Promise<CancelOutcome> {
   const key = bytes(jobId);
+  const { rows: owners } = await db.query<{ owner: Buffer }>("SELECT owner FROM jobs WHERE job_id = $1", [key]);
+  const owner = owners[0]?.owner;
+  if (owner === undefined) return "unknown";
+  if (!(await signedBy(hex(owner) as Address))) return "not_owner";
   return db.tx(async (tx) => {
-    const { rows } = await tx.query<{ owner: Buffer; state: number; held: boolean }>(
-      `SELECT owner, state, ${HELD} AS held FROM jobs WHERE job_id = $1 FOR UPDATE`,
+    const { rows } = await tx.query<{ state: number; held: boolean }>(
+      `SELECT state, ${HELD} AS held FROM jobs WHERE job_id = $1 FOR UPDATE`,
       [key],
     );
     const row = rows[0];
     if (row === undefined) return "unknown";
-    if (!(await signedBy(hex(row.owner) as Address))) return "not_owner";
     if (row.state !== 0 || !row.held) return "not_open";
     const leases = await tx.query(
       "SELECT 1 FROM job_leases WHERE job_id = $1 AND expires_at > now()",

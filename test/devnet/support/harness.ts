@@ -26,7 +26,7 @@ import { jobRegistryAbi } from "../../../src/abi/jobRegistry.js";
 import { commitmentOf, CONTAINER_TAG, SEED_WRAP_BYTES } from "../../../src/container.js";
 import { startStubStore } from "../../support/stub-store.js";
 import { EIP712_NAMES } from "../../../src/orders.js";
-import { sessionDomain } from "../../../src/api/routes/auth.js";
+import { encodeSignIn, signInPayload } from "../../support/siwx.js";
 
 /**
  * The devnet integration suite's shared machinery.
@@ -292,6 +292,13 @@ export function scopedToSchema(url: string, schema: string): string {
 const devnetStore = await startStubStore();
 devnetStore.server.unref();
 
+/**
+ * The sign-in domain every devnet node lists. A client signs in to the API as
+ * the authority it calls, and the node checks the header names a listed one —
+ * not the socket — so one fixed authority serves every ephemeral port.
+ */
+export const DEVNET_SIWX_DOMAIN = "devnet.vorq.test";
+
 export function devnetEnv(options: NodeOptions): Env {
   return {
     ...devnetStore.env(),
@@ -303,6 +310,8 @@ export function devnetEnv(options: NodeOptions): Env {
     READY_LAG_BLOCKS: String(options.readyLagBlocks ?? 7),
     BLOCK_TIME_MS: String(options.blockTimeMs ?? BLOCK_TIME_MS),
     PORT: String(options.port ?? nodePort()),
+    // Every node is reached at `127.0.0.1:<port>`; see `openSession`.
+    SIWX_DOMAINS: DEVNET_SIWX_DOMAIN,
     ...options.env,
   };
 }
@@ -1229,7 +1238,7 @@ export async function postJob(
 ): Promise<PostedJob> {
   const { addresses } = node.config;
   const orderSig = await client.signTypedData(
-    orderTypedData(addresses.chainId, addresses.jobRegistry, terms) as never,
+    orderTypedData(addresses.chainId, addresses.jobRegistry, client.address, terms) as never,
   );
   const body = wireOrder(terms, client.address, orderSig);
 
@@ -1285,50 +1294,20 @@ export const amountOf = (terms: Terms, gasFee: bigint, feeBps: number): bigint =
 export { taskCidHex };
 
 // ---------------------------------------------------------------------------
-// The provider's side: a session, and signed ops the node relays
+// The provider's side: a sign-in, and signed ops the node relays
 // ---------------------------------------------------------------------------
 
-const SESSION_TYPES = {
-  VorqSession: [
-    { name: "address", type: "address" },
-    { name: "nonce", type: "string" },
-  ],
-} as const;
-
-/** The handshake, exactly as the emulator spells it. Returns the bearer token. */
-export async function openSession(
-  node: RunningNode,
-  account: PrivateKeyAccount,
-  role: "client" | "provider",
-): Promise<string> {
-  const challenge = await node.json<{ nonce: string; chain_id: number }>(
-    `/auth/nonce?address=${account.address}`,
-  );
-  if (challenge.status !== 200) {
-    throw new Error(`GET /auth/nonce answered ${challenge.status}`);
-  }
-  const signature = await account.signTypedData({
-    domain: sessionDomain(challenge.body.chain_id),
-    types: SESSION_TYPES,
-    primaryType: "VorqSession",
-    message: { address: account.address, nonce: challenge.body.nonce },
-  });
-  const session = await node.json<{ token: string }>(
-    "/auth/session",
-    jsonBody({
-      address: account.address,
-      nonce: challenge.body.nonce,
-      signature,
-      role,
+/** A `SIGN-IN-WITH-X` header for `account` on `node`'s chain, five minutes long. */
+export async function openSession(node: RunningNode, account: PrivateKeyAccount): Promise<string> {
+  return encodeSignIn(
+    await signInPayload(account, {
+      domain: DEVNET_SIWX_DOMAIN,
+      chainId: node.config.addresses.chainId,
     }),
   );
-  if (session.status !== 200) {
-    throw new Error(`POST /auth/session answered ${session.status}: ${JSON.stringify(session.body)}`);
-  }
-  return session.body.token;
 }
 
-export const bearer = (token: string) => ({ authorization: `Bearer ${token}` });
+export const bearer = (header: string) => ({ "sign-in-with-x": header });
 
 /**
  * The JOB registry's EIP-712 domain — every caller here signs a job op.

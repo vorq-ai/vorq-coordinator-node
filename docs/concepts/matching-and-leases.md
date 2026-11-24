@@ -7,7 +7,7 @@ Matching on VORQ is advisory. The chain decides every claim; the coordinator onl
 
 ## Presence
 
-A provider polls [`GET /evm/jobs?state=Open&model=M&free=N`](../reference/provider-api.md#get-evmjobs) with its provider session. Each poll records that the provider is live for model `M` with `N` free slots. A provider counts as live for `MATCH_LIVENESS_MS` (default 15 seconds) after its last poll.
+A provider polls [`GET /evm/jobs?state=Open&model=M&free=N`](../reference/provider-api.md#get-evmjobs) signed in with its operator key. Each poll records that the provider is live for model `M` with `N` free slots. A provider counts as live for `MATCH_LIVENESS_MS` (default 15 seconds) after its last poll.
 
 ## Candidates on a quote
 
@@ -30,6 +30,8 @@ Every submitted order is held: the coordinator stores it with its order signatur
 A held order goes on chain inside the claim of the provider that takes it: `claim` carries the signed order, so the order is recorded and claimed in one transaction. Until then it costs no gas, locks nothing, and can be cancelled by its owner. It expires at its `expires_at` like any open job. While a provider's claim of it is being relayed, it holds the order's lease and the owner's cancel is refused `order_leased`.
 
 A claim is refused `GasFeeChanged` when the order was quoted at a gas fee other than the live one, and `InsufficientDeposit` when the owner's balance, less the locks of its other claims in flight, does not cover the order.
+
+When the owner requests its withdrawal, no claim can lock its balance (`OwnerExiting`). The next provider poll cancels that owner's held orders instead of leasing them, and they read `cancelled`.
 
 ## The market probe
 

@@ -563,6 +563,7 @@ const required = {
   PIN_S3_KEY: "key-id",
   PIN_S3_SECRET: "secret-value",
   PIN_S3_BUCKET: "vorq-pins",
+  SIWX_DOMAINS: "api.vorq.test",
 };
 
 describe("escrow configuration", () => {

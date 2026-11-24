@@ -10,6 +10,7 @@ import {
 import { jobRegistryAbi } from "../../abi/jobRegistry.js";
 import { providerRegistryAbi } from "../../abi/providerRegistry.js";
 import { atFloor, floorMemo, type Chain } from "../../chain/client.js";
+import { ERC1271_GAS_MARGIN } from "../../chain/owner-sig.js";
 // `atFloor` pins the `/evm/ops` simulate (see `simulateThenRelay`); `floorMemo`
 // serves the claim gates' state reads.
 import { decodeRevert, isVerdict } from "../../chain/revert.js";
@@ -28,8 +29,8 @@ import {
   chainGate,
   requireChain,
   resolveProviderId,
-  sessionGate,
-  sessionOf,
+  signInGate,
+  signerOf,
   type App,
   type RouteDeps,
 } from "../deps.js";
@@ -46,7 +47,7 @@ import {
 import {
   Address as AddressIn,
   Base64,
-  BEARER,
+  SIGN_IN,
   Cid,
   errors,
   Hex as HexIn,
@@ -73,10 +74,10 @@ import { attachFile, findUpload } from "./files.js";
  * key answers to no registry id. The relayer pays gas. That is the whole of its
  * role.
  *
- * **Authority is the op signature; the session is a transport gate only.** A
- * valid session is never sufficient to relay an op somebody else signed — the
- * session's address and the recovered signer are deliberately never compared,
- * because comparing them would imply the session carried an authority it does
+ * **Authority is the op signature; the sign-in is a transport gate only.** A
+ * valid sign-in is never sufficient to relay an op somebody else signed — the
+ * signed-in address and the recovered signer are deliberately never compared,
+ * because comparing them would imply the sign-in carried an authority it does
  * not have. What refuses a forged op is the same thing that refuses it on chain.
  *
  * ## What the node adds to an op
@@ -109,7 +110,7 @@ import { attachFile, findUpload } from "./files.js";
  *
  *   * `result` — the sealed bytes, base64, which this node files itself;
  *   * `result_cid` — the cid of a `POST /v1/files` upload with `purpose=result`
- *     made by this session's own address, for a result too large to inline.
+ *     made by the signed-in address, for a result too large to inline.
  *
  * Either way the name that reaches `submitAndSettle` is one **this node** put in
  * the store. It is not signed — it did not exist when the op was signed — and
@@ -127,8 +128,8 @@ import { attachFile, findUpload } from "./files.js";
  * 201 {…, result_cid}                   settle only: the name this node minted
  * 400 invalid_request_error             the request is malformed          not retryable
  * 400 unknown_result                    result_cid names no result upload not retryable
- *                                       of this session's address
- * 401 authentication_error              no session                        not retryable
+ *                                       of the signed-in address
+ * 401 invalid_sign_in                   no valid sign-in                  not retryable
  * 403 invalid_op_signature              the signature recovers to nobody  not retryable
  * 409 {ok:false, reason, raw?}          THE CHAIN REFUSED IT              not retryable
  * 413 body_too_large                   body past MAX_BODY_BYTES         not retryable
@@ -268,11 +269,6 @@ function needed<T>(value: T | null, what: string): T {
 /**
  * The EIP-712 domain both registries declare: `VORQ` version `2`, over the
  * verifying contract itself.
- *
- * Version **2**, and not the `1` of the session handshake. That difference is
- * deliberate and load-bearing: the handshake is an off-chain auth artifact and
- * must live in a namespace the chain will never accept, so a captured login can
- * never be replayed as an op.
  */
 const opDomain = (registry: "job" | "provider", chainId: number, verifyingContract: Address) =>
   ({ name: EIP712_NAMES[registry], version: "2", chainId, verifyingContract }) as const;
@@ -767,15 +763,15 @@ export function opsRoutes(app: App, deps: RouteDeps): void {
       // unauthenticated caller about chain state or about what a well-formed op
       // looks like. The bound on what such a request makes this process allocate
       // is `MAX_BODY_BYTES`, which acts before any hook.
-      onRequest: [chainGate(deps.chain), sessionGate(deps.db)],
+      onRequest: [chainGate(deps.chain), signInGate(deps)],
       schema: {
         tags: ["ops"],
         summary: "Relay a provider op",
         description:
           "claim, settle, fail, set_identity or request_capacity, each signed over its registry's " +
           "own EIP-712 domain. Simulated as the exact transaction before any gas is spent; a revert " +
-          "answers `409 {ok:false, reason}` and relays nothing. The session is a transport gate only.",
-        security: BEARER,
+          "answers `409 {ok:false, reason}` and relays nothing. The sign-in is a transport gate only.",
+        security: SIGN_IN,
         body: OpBody,
         response: {
           201: OpRelayed,
@@ -786,7 +782,7 @@ export function opsRoutes(app: App, deps: RouteDeps): void {
     },
     async (request, reply) => {
     const chain = requireChain(deps.chain);
-    const session = sessionOf(request);
+    const signedIn = signerOf(request);
     const { signature } = request.body;
     const op = parseOp(request.body, deps.config.addresses.decimals);
 
@@ -872,7 +868,7 @@ export function opsRoutes(app: App, deps: RouteDeps): void {
         ? null
         : await findUpload(deps.db, {
             cid: op.resultCid,
-            owner: session.address,
+            owner: signedIn,
             purpose: "result",
           });
     if (op.resultCid !== null && resultUpload === null) throw unknownResult(op.resultCid);
@@ -939,7 +935,7 @@ export function opsRoutes(app: App, deps: RouteDeps): void {
           // and nothing is relayed.
           const attached = await attachFile(
             deps.db,
-            { cid: op.resultCid, owner: session.address, purpose: "result" },
+            { cid: op.resultCid, owner: signedIn, purpose: "result" },
             deps.config.fileRetentionSeconds,
           );
           if (!attached) throw unknownResult(op.resultCid);
@@ -950,6 +946,8 @@ export function opsRoutes(app: App, deps: RouteDeps): void {
           chain,
           registryAddress,
           data,
+          // `claim` checks the owner's order signature through `SigCheck`.
+          op.name === "claim" ? ERC1271_GAS_MARGIN : 0n,
           reply,
           resume,
           async (reason) => {
@@ -1064,7 +1062,10 @@ export function opsRoutes(app: App, deps: RouteDeps): void {
     ]);
     if (Number(active) >= Number(cap)) return { ok: false, reason: "AtCapacity" };
 
-    // The lock, last as in `claim`.
+    // The lock, last as in `claim`: an exiting owner first, then the funds.
+    if (BigInt(await job(jobRegistryAbi as Abi, jobRegistry, "exitAt", [order.owner]) as bigint) !== 0n) {
+      return { ok: false, reason: "OwnerExiting" };
+    }
     const gate = await fundsGate(chain, order.owner, terms, order.gasFee);
     if ("reason" in gate) return { ok: false, reason: gate.reason };
     if (!claiming.covers(order.owner, jobId, gate.lock, gate.balance)) {
@@ -1147,12 +1148,12 @@ const invalidOpSignature = (): ApiError =>
     "the op signature does not recover to a registered provider",
   );
 
-/** `result_cid` names no `result` upload of this session's address. */
+/** `result_cid` names no `result` upload of the signed-in address. */
 const unknownResult = (cid: string): ApiError =>
   new ApiError(
     400,
     "invalid_request",
-    `result_cid names no upload with purpose 'result' for this session: ${cid}. Upload the ` +
+    `result_cid names no upload with purpose 'result' for the signed-in address: ${cid}. Upload the ` +
       "result to POST /v1/files and settle with the cid it answers with, or send the result inline",
     "result_cid",
     "unknown_result",
@@ -1264,6 +1265,8 @@ async function simulateThenRelay(
   chain: Chain,
   to: Address,
   data: Hex,
+  /** Gas on top of the estimate — {@link ERC1271_GAS_MARGIN} for an op an owner signed. */
+  gasMargin: bigint,
   reply: FastifyReply,
   /**
    * The route that shows whether this op landed — named in the `504`.
@@ -1310,9 +1313,10 @@ async function simulateThenRelay(
     await atFloor(chain, (pin) =>
       chain.publicClient.call({ account: chain.account.address, to, data, ...pin }),
     );
-    gas = await atFloor(chain, (pin) =>
-      chain.publicClient.estimateGas({ account: chain.account, to, data, ...pin }),
-    );
+    gas =
+      (await atFloor(chain, (pin) =>
+        chain.publicClient.estimateGas({ account: chain.account, to, data, ...pin }),
+      )) + gasMargin;
   } catch (error) {
     return chainFailure(reply, error, onRefusal);
   }

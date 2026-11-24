@@ -4,6 +4,7 @@ import {
   createPublicClient,
   custom,
   encodeAbiParameters,
+  getAddress,
   hashDomain,
   keccak256,
   type Address,
@@ -15,6 +16,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import { buildApp } from "../src/api/app.js";
 import { MAX_POST_QUEUE_DEPTH } from "../src/api/routes/post.js";
 import { ENVELOPE_RESERVE_BYTES, INLINE_MAX_BYTES, MAX_BODY_BYTES } from "../src/api/limits.js";
+import { MAX_OWNER_SIG_BYTES } from "../src/api/schemas/common.js";
 import type { Db } from "../src/db/db.js";
 import type { Candidate } from "../src/match/rank.js";
 import type { Indexer, IndexerStatus } from "../src/index/indexer.js";
@@ -56,8 +58,6 @@ import {
 const config = testConfig();
 const { chainId, jobRegistry, usdc } = config.addresses;
 
-/** A session of the owner's, for the balance doors. */
-const SESSION = "vorq_sess_0123456789abcdef0123456789abcdef";
 
 /** The harness's deposit fee, 0.002 USD — what a short balance's deposit adds on top. */
 const DEPOSIT_FEE = 2_000n;
@@ -157,7 +157,7 @@ const orderDomain = {
 } as const;
 
 /**
- * `Order(bytes32 c,uint32 modelId,uint32 slaSecs,uint128 rateIn,uint128 rateOut,`
+ * `Order(address owner,bytes32 c,uint32 modelId,uint32 slaSecs,uint128 rateIn,uint128 rateOut,`
  * `uint32 unitsIn,uint32 unitsOut,uint32 designated,uint64 expiresAt)`
  *
  * `JobRegistry.ORDER_TYPEHASH`, member for member, **and `taskCid` is not one of
@@ -169,6 +169,7 @@ const orderDomain = {
  */
 const orderTypes = {
   Order: [
+    { name: "owner", type: "address" },
     { name: "c", type: "bytes32" },
     { name: "modelId", type: "uint32" },
     { name: "slaSecs", type: "uint32" },
@@ -188,7 +189,8 @@ const legacyOrderTypes = {
 
 const cidHex = (cid: string): Hex => `0x${Buffer.from(cid, "utf8").toString("hex")}`;
 
-const orderMessage = (t: Terms) => ({
+const orderMessage = (t: Terms, signer: Hex) => ({
+  owner: signer,
   c: t.c,
   modelId: Number(t.modelId),
   slaSecs: Number(t.slaSecs),
@@ -205,7 +207,7 @@ const signOrder = (t: Terms, signer = owner): Promise<Hex> =>
     domain: orderDomain,
     types: orderTypes,
     primaryType: "Order",
-    message: orderMessage(t),
+    message: orderMessage(t, signer.address),
   });
 
 /** The same terms, signed over the **old** type string — with a `taskCid` member. */
@@ -214,7 +216,7 @@ const signLegacyOrder = (t: Terms, taskCid: string, signer = owner): Promise<Hex
     domain: orderDomain,
     types: legacyOrderTypes,
     primaryType: "Order",
-    message: { ...orderMessage(t), taskCid: cidHex(taskCid) },
+    message: { ...orderMessage(t, signer.address), taskCid: cidHex(taskCid) },
   });
 
 /** `keccak256(abi.encodePacked(owner, c))` — 20 bytes then 32. */
@@ -279,7 +281,7 @@ interface StoreOptions {
   heldConflict?: boolean;
   /** How long the held insert takes, so two concurrent holds overlap. */
   heldDelayMs?: number;
-  /** The row the cancel door locks for its `job_id`; absent is no row at all. */
+  /** The row the cancel door reads and locks for its `job_id`; absent is no row at all. */
   cancelRow?: { owner: Buffer; state?: number; held?: boolean };
   /** The row has a live lease: a provider may be claiming it. */
   heldLeased?: boolean;
@@ -348,22 +350,10 @@ function stubDb(options: StoreOptions = {}): Db {
     if (text.includes("FROM jobs") && text.includes("state = 0")) {
       return { rows: [...(options.openJobs ?? []), ...heldOpen] };
     }
-    // The bearer the balance doors' session gate reads, for the owner.
-    if (text.includes("FROM sessions")) {
-      return {
-        rows:
-          params?.[0] === SESSION
-            ? [
-                {
-                  token: SESSION,
-                  address: Buffer.from(owner.address.slice(2), "hex"),
-                  role: "client",
-                  provider_id: null,
-                  expires_at: 4_102_444_800n,
-                },
-              ]
-            : [],
-      };
+    // The cancel door's owner read, ahead of its lock.
+    if (text.startsWith("SELECT owner FROM jobs")) {
+      const row = options.cancelRow;
+      return { rows: row === undefined ? [] : [{ owner: row.owner }] };
     }
     if (text.includes("FROM jobs")) {
       const id = `0x${(params?.[0] as Buffer).toString("hex")}`;
@@ -405,7 +395,7 @@ function stubDb(options: StoreOptions = {}): Db {
             rows:
               row === undefined
                 ? []
-                : [{ owner: row.owner, state: row.state ?? 0, held: row.held ?? true }],
+                : [{ state: row.state ?? 0, held: row.held ?? true }],
           };
         }
         if (text.includes("SELECT 1 FROM job_leases")) {
@@ -514,11 +504,15 @@ function harness(
     depositFee?: bigint;
     slaAllowed?: boolean;
     callError?: () => unknown;
-    /** Called per broadcast, as the stub chain's own `sendError`. */
-    sendError?: () => unknown;
     tokenBalance?: Record<string, bigint>;
     /** Job ids the chain has a row for: `getJob` answers `found` for these. */
     onChain?: Set<string>;
+    /** `eth_getCode` by lower-cased address: an owner here signs through ERC-1271. */
+    code?: Record<string, Hex>;
+    /** What a code-bearing owner's `isValidSignature` answers. */
+    isValidSignature?: () => unknown;
+    /** `JobRegistry.exitAt` for every owner; 0 (no exit pending) when absent. */
+    exitAt?: bigint;
   } = {},
   nodeOptions: { partBytes?: number; maxBlobBytes?: number; jobRateLimit?: number } = {},
 ): Harness {
@@ -550,9 +544,11 @@ function harness(
         providerId: 0,
         claimedAt: 0n,
       }),
+      ...(chainOptions.isValidSignature === undefined ? {} : { isValidSignature: chainOptions.isValidSignature }),
+      ...(chainOptions.exitAt === undefined ? {} : { exitAt: chainOptions.exitAt }),
     },
+    code: chainOptions.code,
     callError: chainOptions.callError,
-    sendError: chainOptions.sendError,
     tokenBalance: chainOptions.tokenBalance,
   });
   const app = buildApp({
@@ -804,8 +800,8 @@ describe("POST /v1/jobs — the 402 quote", () => {
   it("reads only the ranking and the owner's open orders from the store, and never the SLA, on the quote path", async () => {
     // A store that answers the ranking, its cursor bump and the open-orders sum
     // and throws on every other query, and an `allowedSla` the stub has no answer
-    // for: the quote path is arithmetic, three cached config reads — `gasFee`,
-    // `feeBps` and `depositFee` — the owner's balance, and two bounded store
+    // for: the quote path is arithmetic, the owner's `exitAt`, three cached config
+    // reads — `gasFee`, `feeBps` and `depositFee` — the owner's balance, and two bounded store
     // reads, and this is what pins that bound.
     const stub = stubChain(config, { views: { gasFee: 0n, feeBps: 100, depositFee: DEPOSIT_FEE } });
     const app = buildApp({
@@ -829,7 +825,7 @@ describe("POST /v1/jobs — the 402 quote", () => {
     const response = await post(app, wire(t, await signOrder(t)));
 
     expect(response.statusCode).toBe(402);
-    expect(ethCalls(stub)).toHaveLength(4);
+    expect(ethCalls(stub)).toHaveLength(5);
   });
 });
 
@@ -1032,13 +1028,65 @@ describe("POST /v1/jobs — validation", () => {
     expect(ok.statusCode).toBe(202);
   });
 
-  it("never reads the payer's code: an order moves no tokens, the deposit door does", async () => {
+  it("checks a key owner's signature as claim will: one code read, no ERC-1271 call", async () => {
     const { app, stub } = harness();
     const t = terms();
     const response = await post(app, submission(wire(t, await signOrder(t)), CONTAINER, await payment(t, amountFor())));
 
     expect(response.statusCode).toBe(202);
-    expect(stub.requests.filter((r) => r.method === "eth_getCode")).toEqual([]);
+    expect(stub.requests.filter((r) => r.method === "eth_getCode")).toHaveLength(1);
+    expect(ethCalls(stub).filter((r) => (r.params as [{ data: Hex }])[0].data.startsWith("0x1626ba7e"))).toEqual([]);
+  });
+
+  describe("an owner with code", () => {
+    const WALLET = getAddress("0x000000000000000000000000000000000000c0de");
+    const WALLET_SIG = `0x${"cd".repeat(MAX_OWNER_SIG_BYTES)}` as Hex;
+    const walletOrder = (t: Terms) => submission(wire(t, WALLET_SIG, undefined, WALLET), CONTAINER, amountField(amountFor()));
+    const asked = (stub: StubChain) =>
+      ethCalls(stub).filter((r) => (r.params as [{ data: Hex }])[0].data.startsWith("0x1626ba7e"));
+
+    it("holds an order its wallet accepts through ERC-1271, asked as the JobRegistry", async () => {
+      const held: unknown[][] = [];
+      const { app, stub } = harness({ held }, { code: { [WALLET.toLowerCase()]: "0x6080" }, isValidSignature: () => "0x1626ba7e" });
+      const response = await post(app, walletOrder(terms()));
+
+      expect(response.statusCode).toBe(202);
+      expect(held).toHaveLength(1);
+      const [call] = asked(stub);
+      expect((call!.params as [{ from: string; to: string }])[0]).toMatchObject({
+        from: config.addresses.jobRegistry.toLowerCase(),
+        to: WALLET,
+      });
+    });
+
+    it("refuses an order its wallet does not accept", async () => {
+      const { app } = harness({}, { code: { [WALLET.toLowerCase()]: "0x6080" }, isValidSignature: () => "0x00000000" });
+      const response = await post(app, walletOrder(terms()));
+
+      expect(response.statusCode).toBe(400);
+      expect(response.json().error.code).toBe("invalid_order_signature");
+    });
+
+    it("answers 503 retryably when the wallet cannot be asked", async () => {
+      const { app } = harness({}, {
+        code: { [WALLET.toLowerCase()]: "0x6080" },
+        isValidSignature: () => "0x1626ba7e",
+        callError: () => unreachableEndpoint(),
+      });
+      const response = await post(app, walletOrder(terms()));
+
+      expect(response.statusCode).toBe(503);
+      expect(response.headers["x-vorq-retryable"]).toBe("true");
+    });
+
+    it("answers wallet_not_deployed for the same signature from an address with no code", async () => {
+      const { app, stub } = harness();
+      const response = await post(app, walletOrder(terms()));
+
+      expect(response.statusCode).toBe(409);
+      expect(response.json().error).toMatchObject({ code: "wallet_not_deployed", param: "owner" });
+      expect(asked(stub)).toEqual([]);
+    });
   });
 
   it("refuses an SLA past MAX_SLA_SECONDS without asking the chain", async () => {
@@ -1131,13 +1179,24 @@ describe("POST /v1/jobs — validation", () => {
     expect(stub.broadcasts).toEqual([]);
   });
 
-  it("refuses a signature that is not 65 bytes", async () => {
+  it("answers wallet_not_deployed for a 64-byte signature from an owner with no code", async () => {
     const { app } = harness();
     const t = terms();
     const response = await post(app, submission(wire(t, `0x${"ab".repeat(64)}` as Hex), CONTAINER, await payment(t, amountFor())));
 
-    expect(response.statusCode).toBe(400);
-    expect(response.json().error.param).toBe("signature");
+    expect(response.statusCode).toBe(409);
+    expect(response.json().error).toMatchObject({ code: "wallet_not_deployed", param: "owner" });
+  });
+
+  it("refuses a signature past MAX_OWNER_SIG_BYTES, or not whole bytes, without asking the chain", async () => {
+    const { app, stub } = harness();
+    const t = terms();
+    for (const signature of [`0x${"ab".repeat(MAX_OWNER_SIG_BYTES + 1)}`, "0xabc"]) {
+      const response = await post(app, submission(wire(t, signature as Hex), CONTAINER, await payment(t, amountFor())));
+      expect(response.statusCode).toBe(400);
+      expect(response.json().error.param).toBe("signature");
+    }
+    expect(stub.requests).toEqual([]);
   });
 
   it("refuses a body past this door's own limit, well above the app-wide one", async () => {
@@ -1257,6 +1316,23 @@ describe("POST /v1/jobs — the hold", () => {
     expect(heldText[0]).toMatch(/SELECT block_number FROM cursor WHERE id = 1/);
   });
 
+  it("refuses an owner whose withdrawal is pending, quoting and holding nothing", async () => {
+    const held: unknown[][] = [];
+    const { app, stub } = harness({ held }, { exitAt: 1_800_086_400n });
+    const t = terms();
+
+    for (const body of [wire(t, await signOrder(t)), await signed(t, amountFor())]) {
+      const response = await post(app, body);
+      expect(response.statusCode).toBe(409);
+      expect(response.headers["x-vorq-retryable"]).toBe("false");
+      expect(response.json().error).toMatchObject({ code: "owner_exiting", param: "owner" });
+      expect(response.json().quote).toBeUndefined();
+    }
+    expect(held).toEqual([]);
+    expect(store.requests).toEqual([]);
+    expect(stub.broadcasts).toEqual([]);
+  });
+
   it("refuses a job_id this node already holds, and files nothing", async () => {
     const t = terms();
     const jobId = jobIdFor(owner.address, t.c);
@@ -1307,49 +1383,6 @@ describe("POST /v1/jobs — the hold", () => {
     expect(answers.map((res) => res.statusCode).sort()).toEqual([202, 409]);
     expect(answers.find((res) => res.statusCode === 409)?.json().quote).toMatchObject({ balance: "0" });
     expect(held).toHaveLength(1);
-  });
-
-  it("lets a withdrawal racing a post leave the balance covering every held order", async () => {
-    // The balance covers the order or the withdrawal, not both. The relayed
-    // withdrawal moves the balance on its broadcast, as the chain would.
-    const holder = owner.address.toLowerCase();
-    const balances = { [holder]: amountFor() };
-    const held: unknown[][] = [];
-    const { app } = harness(
-      { held },
-      {
-        tokenBalance: balances,
-        sendError: () => {
-          balances[holder] -= amountFor();
-          return undefined;
-        },
-      },
-    );
-    const t = terms();
-
-    const [posted, withdrawn] = await Promise.all([
-      post(app, await signed(t, amountFor())),
-      app.inject({
-        method: "POST",
-        url: "/v1/withdrawals",
-        headers: { authorization: `Bearer ${SESSION}` },
-        payload: {
-          owner: owner.address,
-          amount: formatUsd(amountFor(), 6),
-          issued_at: Math.floor(Date.now() / 1000),
-          signature: `0x${"ab".repeat(65)}`,
-        },
-      }),
-    ]);
-
-    // Exactly one of the two drew on the balance, and the other was refused.
-    expect([posted.statusCode === 202, withdrawn.statusCode === 200].filter(Boolean)).toHaveLength(1);
-    if (posted.statusCode === 202) {
-      expect(withdrawn.json().error.code).toBe("insufficient_balance");
-    } else {
-      expect(posted.json().quote).toMatchObject({ balance: "0" });
-      expect(held).toEqual([]);
-    }
   });
 
   it("refuses a wallet past JOB_RATE_LIMIT at the challenge, before it deposits", async () => {
@@ -1690,7 +1723,7 @@ describe("POST /v1/jobs — the hold", () => {
     expect(response.headers["x-vorq-retryable"]).toBe("true");
   });
 
-  it("reports a config read the endpoint answered with a revert as 503, never as a verdict (R77)", async () => {
+  it("reports a view read the endpoint answered with a revert as 503, never as a verdict (R77)", async () => {
     // A verdict by `isVerdict`'s own definition — code 3, "execution reverted" —
     // and that predicate answers "did the endpoint pronounce on **this
     // transaction**". A view read is not the caller's transaction, so the answer
@@ -1707,8 +1740,8 @@ describe("POST /v1/jobs — the hold", () => {
     expect(response.statusCode).toBe(503);
     expect(response.json().error.type).toBe("relay_unavailable");
     // Discriminating, so an operator sees *which* read failed rather than a
-    // generic relay outage.
-    expect(response.json().error.code).toBe("config_read");
+    // generic relay outage: the door's first view read is the owner's `exitAt`.
+    expect(response.json().error.code).toBe("exit_read");
     expect(response.json().error.param).toBeNull();
     expect(response.headers["x-vorq-retryable"]).toBe("true");
     expect(stub.broadcasts).toEqual([]);
@@ -2186,17 +2219,26 @@ describe("POST /v1/jobs/{id}/cancel", () => {
     expect(response.statusCode).toBe(200);
   });
 
-  it("refuses a malformed signature without spending an eth_call", async () => {
+  it("refuses a malformed signature without asking the chain", async () => {
     const { app, stub } = harness({ cancelRow: mine });
 
-    const response = await cancel(app, jobId, {
-      issued_at: Number(now()),
-      signature: `0x${"ab".repeat(10)}`,
-    });
+    const response = await cancel(app, jobId, { issued_at: Number(now()), signature: "0xabc" });
 
     expect(response.statusCode).toBe(400);
     expect(response.json().error.param).toBe("signature");
+    expect(stub.requests).toEqual([]);
+  });
+
+  it("answers wallet_not_deployed for a short signature from an owner with no code, ending nothing", async () => {
+    const heldCancelled: unknown[][] = [];
+    const { app, stub } = harness({ cancelRow: mine, heldCancelled });
+
+    const response = await cancel(app, jobId, { issued_at: Number(now()), signature: `0x${"ab".repeat(10)}` });
+
+    expect(response.statusCode).toBe(409);
+    expect(response.json().error.code).toBe("wallet_not_deployed");
     expect(ethCalls(stub)).toEqual([]);
+    expect(heldCancelled).toEqual([]);
   });
 
   /**

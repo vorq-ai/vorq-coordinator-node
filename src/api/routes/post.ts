@@ -2,6 +2,7 @@ import type { FastifyReply, FastifyRequest, onSendHookHandler } from "fastify";
 import { Type, type Static } from "typebox";
 import type { Hex } from "viem";
 import { chainParams, getJob, type Chain, type ChainParams } from "../../chain/client.js";
+import { verifyOwnerSig } from "../../chain/owner-sig.js";
 import type { Address } from "../../config.js";
 import {
   cancelTypedData,
@@ -22,14 +23,13 @@ import {
   parseAmount,
   parseContent,
   parseOrder,
-  recovers,
   Submission,
   type Content,
 } from "../../submission.js";
 import { pinnerFor, put } from "../../pin/pinner.js";
 import { chainGate, requireChain, type App, type RouteDeps } from "../deps.js";
 import { viewRead } from "../chain-failure.js";
-import { fundsOf, underOwnerFunds } from "../funding.js";
+import { fundsOf, refuseExiting, underOwnerFunds } from "../funding.js";
 import { ApiError, badRequest, errorBody, isRetryable } from "../errors.js";
 import { MAX_BODY_BYTES } from "../limits.js";
 import { formatUsd } from "../../money.js";
@@ -42,8 +42,9 @@ import {
   Hex32,
   HexOut,
   Int,
+  MAX_OWNER_SIG_BYTES,
+  OwnerSig,
   SafeUint,
-  Sig65,
   Uint32,
   Usd,
   UsdOut,
@@ -131,6 +132,10 @@ import { attachFile, findUpload } from "./files.js";
  * 400 unknown_container                 container_cid names no input   not retryable
  *                                       upload of this owner's
  * 409 {error:{code:"DuplicateJob"}}     this job_id is already taken   not retryable
+ * 409 wallet_not_deployed               owner has no code and signed   not retryable
+ *                                       with more than a key's 65 bytes
+ * 409 owner_exiting                     the owner requested its        not retryable
+ *                                       withdrawal; nothing new locks
  * 409 {quote, accepts}                  a fee moved or the balance is  not retryable
  *                                       short; deposit and re-post
  * 413 body_too_large                    body past MAX_BODY_BYTES       not retryable
@@ -158,12 +163,12 @@ import { attachFile, findUpload } from "./files.js";
 /**
  * The largest body `POST /v1/jobs/{id}/cancel` reads, in bytes.
  *
- * Two fields and a 65-byte signature — a few hundred bytes written out, with
- * room for whitespace and for a field a later plan adds. Its own constant
- * because a cancel carries no content and has no reason to inherit a bound sized
- * for one.
+ * Two fields, one of them an owner signature of up to {@link MAX_OWNER_SIG_BYTES}
+ * as hex, plus 4 KiB for the rest, whitespace and a field a later plan adds. Its
+ * own constant because a cancel carries no content and has no reason to inherit
+ * a bound sized for one.
  */
-const MAX_ORDER_ENVELOPE_BYTES = 8 * 1024;
+const MAX_ORDER_ENVELOPE_BYTES = 2 * MAX_OWNER_SIG_BYTES + 4 * 1024;
 
 /**
  * How many posts of **one `job_id`** may be queued behind the one in flight.
@@ -411,13 +416,14 @@ export function postRoutes(app: App, deps: RouteDeps): void {
       throw new ApiError(400, "invalid_request", error.message, "rate_in", "cap_overflow");
     }
 
-    // `claim` recovers this same signature on chain; checking it here is what
-    // keeps an order nobody can claim out of the book.
-    if (!(await recovers(orderTypedData(addresses.chainId, addresses.jobRegistry, terms), owner, signature))) {
+    // `claim` checks this same signature on chain; checking it here, the way
+    // the contract does, is what keeps an order nobody can claim out of the book.
+    const typed = orderTypedData(addresses.chainId, addresses.jobRegistry, owner, terms);
+    if (!(await verifyOwnerSig(chain, owner, typed, signature))) {
       throw new ApiError(
         400,
         "invalid_request",
-        "signature does not recover to owner over this order",
+        "signature is not owner's over this order",
         "signature",
         "invalid_order_signature",
       );
@@ -427,6 +433,10 @@ export function postRoutes(app: App, deps: RouteDeps): void {
     // asked to deposit, and behind the order signature, so the count is only
     // ever read for a wallet that proved it is the one asking.
     limiter.check(owner, terms.modelId);
+
+    // An owner that requested its withdrawal is refused before it is quoted:
+    // `claim` reverts `OwnerExiting` for it until the exit is paid out.
+    await refuseExiting(chain, addresses.jobRegistry, owner);
 
     // ---- no amount: the challenge ------------------------------------------
 
@@ -548,7 +558,7 @@ export function postRoutes(app: App, deps: RouteDeps): void {
     //
     // The balance check the hold rests on and the hold itself run under the
     // owner's funds queue, which every other funds decision for this owner —
-    // another post, a withdrawal, a batch line — also runs under: two of them
+    // another post, a deposit, a batch line — also runs under: two of them
     // interleaved would both read one `available` and over-commit it.
     //
     // The wallet's slot is taken ahead of the queue and given back when the
@@ -595,7 +605,7 @@ export function postRoutes(app: App, deps: RouteDeps): void {
         params: Type.Object({ id: Hex32({ description: "The job id." }) }),
         body: Type.Object({
           issued_at: SafeUint({ description: "Unix seconds." }),
-          signature: Sig65(),
+          signature: OwnerSig({ description: "EIP-712 `Cancel` by the order's owner." }),
         }),
         response: {
           200: Type.Object({ job_id: HexOut() }),
@@ -621,7 +631,7 @@ export function postRoutes(app: App, deps: RouteDeps): void {
     const outcome = await cancelHeld(
       deps.db,
       jobId,
-      (signer) => recovers(cancelTypedData(chainId, jobRegistry, jobId, issuedAt), signer, signature),
+      (signer) => verifyOwnerSig(chain, signer, cancelTypedData(chainId, jobRegistry, jobId, issuedAt), signature),
       async () => (await getJob(chain, jobRegistry, jobId)).found,
     );
     switch (outcome) {
@@ -630,7 +640,7 @@ export function postRoutes(app: App, deps: RouteDeps): void {
       case "unknown":
         throw new ApiError(404, "not_found", `no such job: ${jobId}`, "id");
       case "not_owner":
-        throw refusal("NotTheOwner", "signature does not recover to the owner of this job", "signature");
+        throw refusal("NotTheOwner", "signature is not the owner's over this cancel", "signature");
       case "not_open":
         throw refusal(
           "NotOpen",

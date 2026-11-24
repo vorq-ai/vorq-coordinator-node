@@ -122,9 +122,7 @@ export function jobIdOf(owner: Address, c: Hex): Hex {
 }
 
 /**
- * The EIP-712 domain both registries declare: `VORQ` version `2` — never the
- * handshake's `1`, which is an off-chain namespace on purpose so a captured
- * login can never be replayed as an order.
+ * The EIP-712 domain both registries declare: `VORQ` version `2`.
  *
  * `Cancel(bytes32 jobId,uint64 issuedAt)` lives in this same domain; see
  * {@link cancelTypedData}.
@@ -172,11 +170,13 @@ export function cancelTypedData(chainId: number, jobRegistry: Address, jobId: He
 }
 
 /**
- * `Order(bytes32 c,uint32 modelId,uint32 slaSecs,uint128 rateIn,uint128 rateOut,`
- * `uint32 unitsIn,uint32 unitsOut,uint32 designated,uint64 expiresAt)`
+ * `Order(address owner,bytes32 c,uint32 modelId,uint32 slaSecs,uint128 rateIn,`
+ * `uint128 rateOut,uint32 unitsIn,uint32 unitsOut,uint32 designated,uint64 expiresAt)`
  *
- * `JobRegistry.ORDER_TYPEHASH`, member for member — and **`taskCid` is not one of
- * them**. The client cannot know the name when it signs: it hands the container
+ * `JobRegistry.ORDER_TYPEHASH`, member for member. `owner` is signed because a
+ * contract wallet's signature is its signer key's: without it, one key behind two
+ * wallets would sign an order both could be charged for. **`taskCid` is not a
+ * member**. The client cannot know the name when it signs: it hands the container
  * bytes to this node with the order, the node pins them, and the storage service
  * mints the CID inside the same call. So the CID is a member of the `Order`
  * struct `claim` takes (still in `Posted`, still `EmptyTaskCid` on empty) and not
@@ -191,11 +191,12 @@ export function cancelTypedData(chainId: number, jobRegistry: Address, jobId: He
  * `jobId = keccak256(owner ‖ c)`, every claimant re-derives it from the bytes it
  * fetched, and a locator naming anything else names bytes no claimant accepts.
  */
-export function orderTypedData(chainId: number, jobRegistry: Address, terms: Terms) {
+export function orderTypedData(chainId: number, jobRegistry: Address, owner: Address, terms: Terms) {
   return {
     domain: vorqDomain(chainId, jobRegistry),
     types: {
       Order: [
+        { name: "owner", type: "address" },
         { name: "c", type: "bytes32" },
         { name: "modelId", type: "uint32" },
         { name: "slaSecs", type: "uint32" },
@@ -209,6 +210,7 @@ export function orderTypedData(chainId: number, jobRegistry: Address, terms: Ter
     },
     primaryType: "Order" as const,
     message: {
+      owner,
       c: terms.c,
       modelId: terms.modelId,
       slaSecs: terms.slaSecs,

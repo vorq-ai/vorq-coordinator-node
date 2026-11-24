@@ -2,7 +2,7 @@ import type { Hex } from "viem";
 import { chainParams, type Chain } from "../chain/client.js";
 import type { Config } from "../config.js";
 import type { Db } from "../db/db.js";
-import { fundsLeft, underOwnerFunds } from "../api/funding.js";
+import { exitAtOf, fundsLeft, underOwnerFunds } from "../api/funding.js";
 import { holdOrder } from "../match/held.js";
 import { put, type Pinner } from "../pin/pinner.js";
 import { attachFile } from "../api/routes/files.js";
@@ -15,7 +15,7 @@ import { admitLine, type AdmittedLine, type LineContext } from "./lines.js";
  * ```
  *   read the input object   one fetch, by the CID the `files` row names
  *   split                   one line, one prospective job
- *   admit                   no store, no chain (`lines.ts`)
+ *   admit                   no store; the owner signature as `claim` checks it (`lines.ts`)
  *   fund                    each owner's balance, less its open orders, in file order
  *   file                    one container per admitted line that inlined one;
  *                           the name minted for it IS that line's `task_cid`,
@@ -50,8 +50,14 @@ import { admitLine, type AdmittedLine, type LineContext } from "./lines.js";
  *
  * A line's `batch_lines` row and its held order are written in **one
  * transaction**, so a crash leaves a line either decided and held or undecided
- * and absent. A resumed pass therefore reprocesses **only lines with no row at
- * all**: a row is a decision, and a decision is not revisited.
+ * and absent. A resumed pass therefore admits **only lines with no row at
+ * all**: a row is a decision, and a decision is not revisited — nor is its
+ * signature checked again.
+ *
+ * A line whose admission fails on this node's side (a chain read that did not
+ * answer) stays undecided: the lines already decided in the pass are recorded
+ * and held, the batch stays `validating`, and the pass throws for the log. The
+ * next pass admits only what is still undecided.
  */
 
 /**
@@ -66,9 +72,17 @@ import { admitLine, type AdmittedLine, type LineContext } from "./lines.js";
 const PIN_CONCURRENCY = 8;
 
 /**
+ * How many lines are admitted at once. Admission reads the chain for each
+ * line's owner signature (its code, a wallet's ERC-1271), so a file is not
+ * checked one round trip at a time — and not with 50 000 reads in flight
+ * against the endpoint every door shares.
+ */
+const ADMIT_CONCURRENCY = 8;
+
+/**
  * How many of one owner's lines are funded and held per turn of its funds queue.
  *
- * The queue is the one that owner's posts and withdrawals wait in, so a batch of
+ * The queue is the one that owner's posts and deposits wait in, so a batch of
  * 50 000 lines holds it a chunk at a time rather than for the whole file.
  */
 const HOLD_CHUNK = 256;
@@ -153,19 +167,18 @@ export async function holdBatch(deps: BatchWorkerDeps, batchId: string): Promise
   }
 
   const lines = splitLines(content);
-  const decided = await decide(deps, batch, lines);
 
   // Every line that already carries a row is already decided; only the rest is
   // this pass's work. See the header: a row is a decision, and a resumed pass
   // does not revisit one.
-  const done = await recordedLines(deps.db, batchId);
-  const pending = decided.filter((decision) => !done.has(decision.lineNo));
+  const recorded = await recordedLines(deps.db, batchId);
+  const { decisions, failure } = await decide(deps, batch, lines, recorded);
 
-  const skips = pending.filter((decision) => decision.kind === "skip");
-  if (skips.length > 0) await writeSkips(deps.db, batchId, skips);
-
-  const holds = pending.flatMap((decision) => (decision.kind === "hold" ? [decision] : []));
+  const holds = decisions.flatMap((decision) => (decision.kind === "hold" ? [decision] : []));
   const held = await holdFunded(deps, batchId, holds);
+
+  // Lines are still undecided: the batch stays `validating` for the next pass.
+  if (failure !== null) throw failure;
 
   await deps.db.query(
     `UPDATE batches
@@ -174,7 +187,7 @@ export async function holdBatch(deps: BatchWorkerDeps, batchId: string): Promise
     [batchId, nowSeconds()],
   );
 
-  return { batchId, held, skipped: pending.length - held };
+  return { batchId, held, skipped: decisions.length - held };
 }
 
 // ---------------------------------------------------------------------------
@@ -197,33 +210,44 @@ function splitLines(content: Buffer): string[] {
     .filter((line) => line.length > 0);
 }
 
-/** The line numbers this batch has already decided. */
-async function recordedLines(db: Db, batchId: string): Promise<Set<number>> {
-  const { rows } = await db.query<{ line_no: string }>(
-    "SELECT line_no FROM batch_lines WHERE batch_id = $1",
+/** The lines this batch has already decided: line number → the job it holds, or `null` for a skip. */
+async function recordedLines(db: Db, batchId: string): Promise<Map<number, Hex | null>> {
+  const { rows } = await db.query<{ line_no: string; job_id: Buffer | null }>(
+    "SELECT line_no, job_id FROM batch_lines WHERE batch_id = $1",
     [batchId],
   );
-  return new Set(rows.map((row) => Number(row.line_no)));
+  return new Map(
+    rows.map((row) => [Number(row.line_no), row.job_id === null ? null : (`0x${row.job_id.toString("hex")}` as Hex)]),
+  );
 }
 
 /**
- * Admit every line, then file the bytes of the ones that survived.
+ * Admit every undecided line, then file the bytes of the ones that survived.
+ * Every skip is recorded here; the holds are the caller's.
  *
  * The two halves are in this order because admission costs no store round trip
  * and pinning does: a file of 50 000 lines whose signatures are all wrong costs
  * one pass over the bytes and no objects at all.
+ *
+ * `failure` is the first node-side failure that left a line undecided; the
+ * decisions are every line this pass did decide.
  */
 async function decide(
   deps: BatchWorkerDeps,
   batch: BatchRow,
   lines: string[],
-): Promise<Decision[]> {
+  recorded: ReadonlyMap<number, Hex | null>,
+): Promise<{ decisions: Decision[]; failure: unknown }> {
+  const pending = lines.flatMap((raw, index) => (recorded.has(index + 1) ? [] : [{ lineNo: index + 1, raw }]));
+
   // A batch cancelled while it was still validating holds nothing. Its lines are
   // recorded as skipped so the fold has something to count — a batch with no
   // lines at all reads as `0 of 0 done`, which is `completed`, which is a lie
   // about a batch nobody ran.
   if (batch.cancelling_at !== null) {
-    return lines.map((_, index) => ({ lineNo: index + 1, kind: "skip", reason: "cancelled" }));
+    const cancelled: Decision[] = pending.map(({ lineNo }) => ({ lineNo, kind: "skip", reason: "cancelled" }));
+    await writeSkips(deps.db, batch.batch_id, cancelled);
+    return { decisions: cancelled, failure: null };
   }
 
   const chain = requireChain(deps.chain);
@@ -234,6 +258,7 @@ async function decide(
     endpoint: batch.endpoint,
     owner: batch.owner,
     addresses: deps.config.addresses,
+    chain,
     // One instant for the whole file: two lines with the same expiry must not be
     // judged differently because the split took a second.
     now: nowSeconds(),
@@ -243,11 +268,24 @@ async function decide(
 
   const admitted: { lineNo: number; line: AdmittedLine }[] = [];
   const decisions = new Map<number, Decision>();
-  const seen = new Set<Hex>();
+  // The jobs earlier passes held count as seen, so a later line naming one is
+  // the same duplicate it would have been in one pass.
+  const seen = new Set<Hex>([...recorded.values()].filter((jobId): jobId is Hex => jobId !== null));
 
-  for (const [index, raw] of lines.entries()) {
-    const lineNo = index + 1;
-    const verdict = await admitLine(raw, context);
+  // A failed line is left undecided rather than failing the lines around it.
+  let failure: unknown = null;
+  const verdicts = await mapLimited(pending, ADMIT_CONCURRENCY, async ({ lineNo, raw }) => {
+    try {
+      return { lineNo, verdict: await admitLine(raw, context) };
+    } catch (error) {
+      failure ??= error;
+      return { lineNo, verdict: null };
+    }
+  });
+
+  // In file order, so the first of two lines naming one job is the one held.
+  for (const { lineNo, verdict } of verdicts) {
+    if (verdict === null) continue;
     if (!verdict.ok) {
       decisions.set(lineNo, { lineNo, kind: "skip", reason: verdict.skip.code });
       continue;
@@ -262,6 +300,10 @@ async function decide(
     seen.add(verdict.line.jobId);
     admitted.push({ lineNo, line: verdict.line });
   }
+  // Recorded now, so no later failure in the pass sends these lines through
+  // admission again.
+  const refused = [...decisions.values()];
+  await writeSkips(deps.db, batch.batch_id, refused);
 
   // One query for the whole file rather than one per line. A model the catalog
   // does not enable is a refusal every claim would meet (`ModelDisabled`), made
@@ -281,10 +323,23 @@ async function decide(
   // rest are skipped rather than held to rest until they expire. One read per
   // owner, here so an unfunded line files no bytes; the read each hold rests on
   // is made again under the owner's funds queue (`holdFunded`).
+  //
+  // An owner that requested its withdrawal funds nothing: `claim` refuses it
+  // until the exit is paid out. Read once per owner, like its funds.
   const left = new Map<string, bigint>();
+  const exiting = new Map<string, boolean>();
   const pinnable: typeof modelled = [];
   for (const entry of modelled) {
     const owner = entry.line.owner.toLowerCase();
+    let exits = exiting.get(owner);
+    if (exits === undefined) {
+      exits = (await exitAtOf(chain, deps.config.addresses.jobRegistry, entry.line.owner)) !== 0n;
+      exiting.set(owner, exits);
+    }
+    if (exits) {
+      decisions.set(entry.lineNo, { lineNo: entry.lineNo, kind: "skip", reason: "owner_exiting" });
+      continue;
+    }
     const funds =
       left.get(owner) ??
       (await fundsLeft(chain, deps.db, deps.config.addresses.jobRegistry, entry.line.owner, feeBps, context.now));
@@ -298,10 +353,10 @@ async function decide(
   }
 
   // The bytes, filed — and for a line that named an upload, the upload adopted
-  // instead. A failure here throws and the pass is retried whole: no row has
-  // been written yet, so there is nothing half-decided to reconcile. A line
-  // whose file the sweep took between admission and here is the same skip a
-  // miss in `admitLine` is.
+  // instead. A failure here throws, and the next pass takes up every line with
+  // no row: only admission's skips are written yet, so nothing is half-decided.
+  // A line whose file the sweep took between admission and here is the same
+  // skip a miss in `admitLine` is.
   const filed = await mapLimited(pinnable, PIN_CONCURRENCY, async ({ lineNo, line }) => {
     if (line.content.kind === "inline") {
       return { lineNo, line, taskCid: await put(deps.pinner, line.content.bytes) };
@@ -322,10 +377,14 @@ async function decide(
     );
   }
 
-  return lines.map((_, index) => {
-    const lineNo = index + 1;
-    return decisions.get(lineNo) ?? { lineNo, kind: "skip", reason: "invalid_line" };
-  });
+  const refusedLines = new Set(refused.map((decision) => decision.lineNo));
+  const all = [...decisions.values()].sort((a, b) => a.lineNo - b.lineNo);
+  await writeSkips(
+    deps.db,
+    batch.batch_id,
+    all.filter((decision) => decision.kind === "skip" && !refusedLines.has(decision.lineNo)),
+  );
+  return { decisions: all, failure };
 }
 
 /** Which of these model ids the catalog both knows and enables. */
@@ -364,7 +423,8 @@ async function mapLimited<T, R>(
  * Returns how many were held.
  *
  * The funding in {@link decide} ran before the pins and outside the queue, so a
- * post or a withdrawal of the same owner may have drawn on the balance since.
+ * post of the same owner, or its own withdrawal on chain, may have drawn on the
+ * balance since.
  * Under the queue nothing else decides against this owner's funds, so each line
  * is held only while what the owner can still fund covers it, in file order,
  * and the rest are recorded as `insufficient_funds`.
@@ -418,6 +478,7 @@ async function holdFunded(
 }
 
 async function writeSkips(db: Db, batchId: string, skips: Decision[]): Promise<void> {
+  if (skips.length === 0) return;
   await db.query(
     `INSERT INTO batch_lines (batch_id, line_no, skip_reason)
      SELECT $1, * FROM unnest($2::bigint[], $3::text[])

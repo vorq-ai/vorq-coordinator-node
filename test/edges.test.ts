@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import { buildApp } from "../src/api/app.js";
 import type { Db } from "../src/db/db.js";
 import type { Indexer, IndexerStatus } from "../src/index/indexer.js";
+import { SIGNER, signIn } from "./support/siwx.js";
 import { stubChain, testConfig } from "./support/stub-chain.js";
 import { MAX_QUOTES, PushBody, parseStoredSnapshot } from "../src/asks/push.js";
 import { loadConfig, NUMERIC } from "../src/config.js";
@@ -172,15 +173,16 @@ function env(overrides: Record<string, string>): NodeJS.ProcessEnv {
     PIN_S3_KEY: "key-id",
     PIN_S3_SECRET: "secret-value",
     PIN_S3_BUCKET: "vorq-pins",
+    SIWX_DOMAINS: "api.vorq.test",
     ...overrides,
   } as NodeJS.ProcessEnv;
 }
 
-/** The one session these tests hold, so `/evm/ops` reaches its parse at all. */
-const SESSION = "vorq_sess_0123456789abcdef0123456789abcdef";
+/** The one sign-in these tests hold, so `/evm/ops` reaches its parse at all. */
+const SESSION = await signIn(SIGNER, { chainId: testConfig().addresses.chainId });
 
 /**
- * A database that answers the session lookup and refuses everything else.
+ * A database that refuses everything.
  *
  * Refusing the rest is the assertion: every bound below is checked while parsing,
  * before any projection read, so a query here would mean the parse had already
@@ -188,23 +190,7 @@ const SESSION = "vorq_sess_0123456789abcdef0123456789abcdef";
  */
 const refusingDb = (): Db =>
   ({
-    query: (async (text: string, params?: readonly unknown[]) => {
-      if (text.includes("FROM sessions")) {
-        return {
-          rows:
-            params?.[0] === SESSION
-              ? [
-                  {
-                    token: SESSION,
-                    address: Buffer.alloc(20, 0x77),
-                    role: "client",
-                    provider_id: null,
-                    expires_at: 4_102_444_800n,
-                  },
-                ]
-              : [],
-        };
-      }
+    query: (async (text: string) => {
       throw new Error(`no query expected before the bound is checked: ${text}`);
     }) as unknown as Db["query"],
     tx: () => Promise.reject(new Error("no transaction expected")),
@@ -310,7 +296,7 @@ describe("the route-level length caps, at their edges (R78)", () => {
       server.inject({
         method: "POST",
         url,
-        headers: { authorization: `Bearer ${SESSION}`, "content-type": "application/json" },
+        headers: { ...SESSION, "content-type": "application/json" },
         payload: JSON.stringify(body("x".repeat(pad))),
       });
 
@@ -345,7 +331,7 @@ describe("the route-level length caps, at their edges (R78)", () => {
       server.inject({
         method: "POST",
         url: "/evm/ops",
-        headers: { authorization: `Bearer ${SESSION}` },
+        headers: SESSION,
         payload: op(size),
       });
     const at = await post(32_768);
@@ -354,29 +340,6 @@ describe("the route-level length caps, at their edges (R78)", () => {
     notAboutLength(at.json(), "evidence");
     expect(past.statusCode).toBe(400);
     expect(past.json().error).toMatchObject({ param: "evidence" });
-    await server.close();
-  });
-
-  it("takes a 128-character nonce and refuses 129 (auth.ts)", async () => {
-    const server = app();
-    const handshake = (size: number) => ({
-      method: "POST" as const,
-      url: "/auth/session",
-      payload: {
-        address: `0x${"cc".repeat(20)}`,
-        nonce: "a".repeat(size),
-        signature: `0x${"11".repeat(65)}`,
-      },
-    });
-
-    // At the bound the nonce is looked up, which needs the database this app
-    // refuses — so anything but a `400 param:"nonce"` proves the length passed.
-    const at = await server.inject(handshake(128));
-    const past = await server.inject(handshake(129));
-
-    notAboutLength(at.json(), "nonce");
-    expect(past.statusCode).toBe(400);
-    expect(past.json().error).toMatchObject({ param: "nonce" });
     await server.close();
   });
 });

@@ -33,8 +33,8 @@ export const MAX_BODY_BYTES = 20 * 1024 * 1024;
 /**
  * What {@link INLINE_MAX_BYTES} leaves free for everything that is not content.
  *
- * The order, the payment and a 65-byte signature come to well under a KiB; a
- * settle's envelope is smaller still. 64 KiB is far more than either needs, and
+ * The order, the payment and an owner signature of up to `MAX_OWNER_SIG_BYTES`
+ * (1792 bytes as hex) come to about 3 KiB; a settle's envelope is smaller still. 64 KiB is far more than either needs, and
  * deliberately so — the cost of reserving too much is a slightly lower inline
  * threshold, while the cost of reserving too little is refusing a payload the
  * client had already decided was inlineable, which is the one failure this

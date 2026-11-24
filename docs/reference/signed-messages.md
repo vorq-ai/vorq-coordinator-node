@@ -3,18 +3,28 @@ title: Signed messages
 description: Every EIP-712 domain and type the coordinator verifies, and where each is used.
 ---
 
-Every write is authorised by an EIP-712 signature (65 bytes, `0x`-hex). Field widths below are the contracts' own. `GET /evm/chain` returns the chain id and contract addresses the domains need.
+The wallet sign-in is not EIP-712: it is an EIP-4361 message signed with `personal_sign`, described in [Auth API](./auth-api.md).
+
+Every write is authorised by an EIP-712 signature, `0x`-hex. Field widths below are the contracts' own. `GET /evm/chain` returns the chain id and contract addresses the domains need.
+
+## Owner signatures
+
+`Order`, `Cancel` and the deposit's `ReceiveWithAuthorization` are signed by the owner, and the owner may be a key or a contract wallet. The coordinator checks them as the contracts do, at its latest proven block:
+
+- **No code at `owner`:** exactly 65 bytes, `v` 27 or 28, recovering to `owner`. Any other length is refused `409 wallet_not_deployed`: a contract wallet must be deployed before it deposits, orders or cancels.
+- **Code at `owner`** (a smart account, or an EIP-7702 delegation): ERC-1271 `isValidSignature(digest, signature)`, called with 40 000 gas from the `JobRegistry`, must return `0x1626ba7e`.
+
+An owner signature is at most 896 bytes. Provider signatures are exactly 65 bytes.
 
 ## Domains
 
 | Domain `name` | `version` | `chainId` | `verifyingContract` | Types |
 | --- | --- | --- | --- | --- |
-| `VORQ Jobs` | `2` | deployment chain | `JobRegistry` | `Order`, `Cancel`, `Claim`, `Settle`, `Fail`, `Withdraw` |
+| `VORQ Jobs` | `2` | deployment chain | `JobRegistry` | `Order`, `Cancel`, `Claim`, `Settle`, `Fail` |
 | `VORQ Providers` | `2` | deployment chain | `ProviderRegistry` | `SetIdentity`, `RequestCapacity` |
 | `VORQ Asks` | `2` | deployment chain | `AskRegistry` | `AskSnapshot` |
 | payment token's `token_domain.name` | `token_domain.version` | deployment chain | payment token | `ReceiveWithAuthorization` |
 | `VORQ Escrow` | `1` | deployment chain | *(none)* | `Release`, `HandoverAuth` |
-| `VORQ Session` | `1` | deployment chain | *(none)* | `VorqSession` |
 
 At boot the coordinator checks the job, provider, ask and payment-token domains against each contract's `DOMAIN_SEPARATOR` and refuses to start on a mismatch.
 
@@ -23,10 +33,10 @@ At boot the coordinator checks the job, provider, ask and payment-token domains 
 ### Order
 
 ```
-Order(bytes32 c,uint32 modelId,uint32 slaSecs,uint128 rateIn,uint128 rateOut,uint32 unitsIn,uint32 unitsOut,uint32 designated,uint64 expiresAt)
+Order(address owner,bytes32 c,uint32 modelId,uint32 slaSecs,uint128 rateIn,uint128 rateOut,uint32 unitsIn,uint32 unitsOut,uint32 designated,uint64 expiresAt)
 ```
 
-Signed by the owner. Used by [`POST /v1/jobs`](./client-api.md#post-v1jobs); the coordinator holds it and the provider's `claim` carries it on chain, where the contract recovers it. `taskCid` is not signed: the coordinator mints it when it stores the container. `rateIn` and `rateOut` are the body's USD rates times 10^decimals: `"0.05"` is signed as `50000` (see [Conventions](./conventions.md#numbers)).
+Signed by the owner. Used by [`POST /v1/jobs`](./client-api.md#post-v1jobs); the coordinator holds it and the provider's `claim` carries it on chain, where the contract checks it. `owner` is signed so that one key behind two wallets cannot sign an order both are charged for. `taskCid` is not signed: the coordinator mints it when it stores the container. `rateIn` and `rateOut` are the body's USD rates times 10^decimals: `"0.05"` is signed as `50000` (see [Conventions](./conventions.md#numbers)).
 
 ### Cancel
 
@@ -34,7 +44,7 @@ Signed by the owner. Used by [`POST /v1/jobs`](./client-api.md#post-v1jobs); the
 Cancel(bytes32 jobId,uint64 issuedAt)
 ```
 
-Signed by the owner. Used by [`POST /v1/jobs/{id}/cancel`](./client-api.md#post-v1jobsidcancel), where the coordinator recovers it against the held order's owner. `issuedAt` within ±600 seconds.
+Signed by the owner. Used by [`POST /v1/jobs/{id}/cancel`](./client-api.md#post-v1jobsidcancel), where the coordinator checks it against the held order's owner. `issuedAt` within ±600 seconds.
 
 ### Claim
 
@@ -59,14 +69,6 @@ Fail(bytes32 jobId,uint64 issuedAt)
 ```
 
 Signed by the provider wallet. `op: "fail"`. `issuedAt` within ±600 seconds.
-
-### Withdraw
-
-```
-Withdraw(uint128 amount,uint64 issuedAt)
-```
-
-Signed by the owner. Used by [`POST /v1/withdrawals`](./client-api.md#post-v1withdrawals). `amount` is the body's USD amount times 10^decimals. `issuedAt` within ±600 seconds, and greater than the owner's last withdrawal's.
 
 ## Provider registry
 
@@ -116,7 +118,7 @@ EIP-3009, in the payment token's own domain. Signed by the owner as `auth_sig` o
 | `validBefore` | the body's `valid_before` |
 | `nonce` | the body's `nonce`, 32 random bytes |
 
-The depositor must be an account with no contract code. Each authorization can be used once.
+The payment token checks `auth_sig` itself, by ERC-1271 for an owner with code. Each authorization can be used once.
 
 ## Escrow
 
@@ -135,13 +137,3 @@ HandoverAuth(bytes32 channelPubkey,uint64 issuedAt)
 ```
 
 Signed with an `OPERATOR_KEY`. Used by [`POST /handover`](./escrow-api.md#post-handover) between development-mode instances.
-
-## Session
-
-### VorqSession
-
-```
-VorqSession(address address,string nonce)
-```
-
-Signed by the wallet opening the session. Used by [`POST /auth/session`](./auth-api.md#post-authsession).

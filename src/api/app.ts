@@ -15,7 +15,6 @@ import type { App, WireTypeProvider } from "./deps.js";
 import { ApiError, fail } from "./errors.js";
 import { escrowRoutes } from "./escrow.js";
 import { askBookRoutes, askRoutes } from "./routes/asks.js";
-import { authRoutes } from "./routes/auth.js";
 import { batchCreateRoute, batchRoutes } from "./routes/batches.js";
 import { catalogRoutes } from "./routes/catalog.js";
 import { fileRoutes } from "./routes/files.js";
@@ -47,7 +46,7 @@ import { toJsonText } from "./serialize.js";
  * The corollary is what decides where a route goes, and R28 follows from it
  * rather than the other way round: a route that reads the **chain** rather than
  * the index — `/evm/chain`, `/evm/ops`,
- * `/evm/simulate/claim`, and the auth handshake — is registered **outside** the
+ * and `/evm/simulate/claim` — is registered **outside** the
  * gate and carries **no** `as_of_block`. Gating those would be actively wrong:
  * `/evm/simulate/claim` exists precisely to be meaningful during the finality
  * lag (R22), and a claim refused for a second because the index was catching up
@@ -140,7 +139,7 @@ export function buildApp({
   // Route schemas validate through `schemas/ajv.ts`: bodies uncoerced, path and
   // query parameters coerced from their digits.
   app.setValidatorCompiler(compileSchema);
-  app.decorateRequest("session", null);
+  app.decorateRequest("signer", null);
 
   // **Root instance, before everything, and outside the readiness gate.** The
   // gate is the encapsulated plugin at the bottom of this file; a preflight
@@ -247,14 +246,17 @@ export function buildApp({
       },
       // The node that serves this document: every node publishes its own.
       servers: [{ url: "/" }],
-      // Open unless an operation names `bearerAuth`.
+      // Open unless an operation names `signInWithX`.
       security: [],
       components: {
         securitySchemes: {
-          bearerAuth: {
-            type: "http",
-            scheme: "bearer",
-            description: "A session token from `POST /auth/session`: `vorq_sess_…`.",
+          signInWithX: {
+            type: "apiKey",
+            in: "header",
+            name: "SIGN-IN-WITH-X",
+            description:
+              "The x402 Sign-In-With-X header (CAIP-122): base64(JSON) of an EIP-4361 " +
+              "sign-in and its signature, at most 1 h long.",
           },
         },
       },
@@ -380,7 +382,6 @@ function routes(
   // them. `/evm/simulate/claim` is the sharpest case (R22): it is the advisory
   // pre-sign gate a daemon consults *during* the finality lag, and gating it
   // would make it answer 503 in exactly the window it exists for.
-  authRoutes(app, { db, config, chain });
   relayRoutes(app, { db, config, chain });
   opsRoutes(app, { db, config, chain });
   // The client's submission door. Outside the gate for the same reason `/evm/ops`

@@ -7,8 +7,9 @@ import type { Addresses, Config } from "../src/config.js";
 import { openDb, type Db } from "../src/db/db.js";
 import { formatUsd } from "../src/money.js";
 import { UINT128_MAX } from "../src/orders.js";
-import { createSession } from "../src/api/sessions.js";
+import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import type { Indexer, IndexerStatus } from "../src/index/indexer.js";
+import { bytesOf, OTHER, SIGNER, signIn } from "./support/siwx.js";
 import { bareRevert, stubChain } from "./support/stub-chain.js";
 
 /**
@@ -53,6 +54,7 @@ function config(overrides: Partial<Config> = {}): Config {
     // No browser calls a node under test. Spec 02: an empty list registers no
     // CORS at all, which is the shipped default.
     corsOrigins: [],
+    siwxDomains: ["api.vorq.test"],
     maxBlobBytes: MAX_BLOB_BYTES,
     fileRetentionSeconds: 2_592_000,
     pinS3: {
@@ -478,7 +480,7 @@ describe.skipIf(!TEST_DATABASE_URL)("read API", () => {
   beforeEach(async () => {
     for (const table of [
       "jobs", "providers", "models", "allowlist", "cursor", "asks_chain",
-      "sessions", "provider_presence", "job_leases", "provider_names",
+      "provider_presence", "job_leases", "provider_names",
     ]) {
       await db.query(`DELETE FROM ${table}`);
     }
@@ -895,9 +897,13 @@ describe.skipIf(!TEST_DATABASE_URL)("read API", () => {
   });
 
   describe("GET /evm/jobs as the provider poll (free=)", () => {
-    const providerToken = () => createSession(db, bytes(0xcc, 20), "provider", 1n);
-    const poll = async (url: string, token: string) =>
-      app.inject({ method: "GET", url, headers: { authorization: `Bearer ${token}` } });
+    /** Provider 1, operated by {@link SIGNER}, signed in. */
+    const providerToken = async () => {
+      await seedProvider({ provider_id: 1, operator: bytesOf(SIGNER) });
+      return { token: await signIn(SIGNER, { chainId: ADDRESSES.chainId }) };
+    };
+    const poll = async (url: string, token: Record<string, string>) =>
+      app.inject({ method: "GET", url, headers: token });
     const lease = (jobId: Buffer, providerId: number, live = true) =>
       db.query(
         "INSERT INTO job_leases (job_id, provider_id, expires_at) VALUES ($1, $2, now() + $3::interval)",
@@ -916,13 +922,14 @@ describe.skipIf(!TEST_DATABASE_URL)("read API", () => {
         "SELECT free_slots, seen_at, last_assigned_at FROM provider_presence WHERE provider_id = 1 AND model_id = 7",
       );
 
-    it("needs a session", async () => {
+    it("needs a sign-in", async () => {
       const res = await get("/evm/jobs?state=Open&model=7&free=1");
       expect(res.statusCode).toBe(401);
     });
 
-    it("refuses a client session: only a provider has leases", async () => {
-      const { token } = await createSession(db, bytes(0xdd, 20), "client", null);
+    it("refuses a signer that operates no provider: only a provider has leases", async () => {
+      const client = privateKeyToAccount(generatePrivateKey());
+      const token = await signIn(client, { chainId: ADDRESSES.chainId });
       const res = await poll("/evm/jobs?state=Open&model=7&free=1", token);
       expect(res.statusCode).toBe(403);
       expect(res.json().error.code).toBe("not_registered");
@@ -1015,7 +1022,8 @@ describe.skipIf(!TEST_DATABASE_URL)("read API", () => {
         hex(second),
       ]);
       // The next provider gets what is left, and only that.
-      const { token: other } = await createSession(db, bytes(0xce, 20), "provider", 2n);
+      await seedProvider({ provider_id: 2, operator: bytesOf(OTHER) });
+      const other = await signIn(OTHER, { chainId: ADDRESSES.chainId });
       expect(jobIds(await poll("/evm/jobs?state=Open&model=7&free=5", other))).toEqual([hex(third)]);
       expect(await leases()).toEqual([[hex(first), 1], [hex(second), 1], [hex(third), 2]]);
     });
@@ -1056,7 +1064,7 @@ describe.skipIf(!TEST_DATABASE_URL)("read API", () => {
       ]);
     });
 
-    it("leaves the public book session-blind: without free the same URL lists every open job", async () => {
+    it("leaves the public book sign-in-blind: without free the same URL lists every open job", async () => {
       const { token } = await providerToken();
       await seedModel(7);
       await seedJob({ job_id: bytes(0x11) });
@@ -1323,6 +1331,20 @@ describe.skipIf(!TEST_DATABASE_URL)("read API", () => {
         expect(res.json().capacity).toBe(capacity);
       },
     );
+
+    it("finds the provider an operator signs for, with no sign-in, and nothing for a stranger", async () => {
+      await seedProvider({ provider_id: 1, operator: bytes(0xcc, 20) });
+      await seedProvider({ provider_id: 2, operator: bytes(0xce, 20) });
+
+      const hit = await get(`/evm/providers?operator=${hex(bytes(0xce, 20))}`);
+      expect(hit.statusCode).toBe(200);
+      expect(hit.json().providers.map((p: { provider_id: number }) => p.provider_id)).toEqual([2]);
+      expect(hit.json().as_of_block).toBe(4242);
+
+      const miss = await get(`/evm/providers?operator=${hex(bytes(0xdd, 20))}`);
+      expect(miss.json().providers).toEqual([]);
+      expect((await get("/evm/providers")).json().providers).toHaveLength(2);
+    });
 
     it("counts only claimed jobs as active", async () => {
       await seedProvider({ provider_id: 1 });

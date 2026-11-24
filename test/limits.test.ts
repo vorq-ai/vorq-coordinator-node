@@ -6,6 +6,7 @@ import {
   MAX_BODY_BYTES,
   base64Length,
 } from "../src/api/limits.js";
+import { MAX_OWNER_SIG_BYTES } from "../src/api/schemas/common.js";
 
 /**
  * One ceiling, and the inline rule derived from it.
@@ -50,11 +51,12 @@ describe("body limits", () => {
   });
 
   it("reserves room the envelope cannot plausibly exceed", () => {
-    // The order, the payment and a 65-byte signature come to well under a KiB.
-    // 64 KiB is the reserve because being wrong here means refusing a payload
-    // the client believed was inlineable, which is the one failure the shared
-    // derivation exists to make impossible.
+    // The order, the payment and the longest owner signature, as hex, with
+    // 4 KiB for the rest. 64 KiB is the reserve because being wrong here means
+    // refusing a payload the client believed was inlineable, which is the one
+    // failure the shared derivation exists to make impossible.
     expect(ENVELOPE_RESERVE_BYTES).toBe(64 * 1024);
+    expect(2 + 2 * MAX_OWNER_SIG_BYTES + 4 * 1024).toBeLessThan(ENVELOPE_RESERVE_BYTES);
   });
 
   it("counts base64 the way the encoder does", () => {

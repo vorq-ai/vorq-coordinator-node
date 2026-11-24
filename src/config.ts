@@ -220,6 +220,12 @@ export interface Config {
    * `src/api/cors.ts` for what is done with them.
    */
   corsOrigins: string[];
+  /**
+   * The domains a `SIGN-IN-WITH-X` header may name (`src/api/siwx.ts`): the
+   * public API host, the private host providers call, the web app's host.
+   * Required — a node that signs nobody in serves no gated door.
+   */
+  siwxDomains: string[];
   /** How far the indexer may trail the head and still report ready. */
   readyLagBlocks: number;
   /**
@@ -288,7 +294,7 @@ export interface Config {
   match: MatchConfig;
   /** Jobs one wallet may post for one model in 24 hours; `0` is no limit. */
   jobRateLimit: number;
-  /** Deposits plus withdrawals one wallet may have relayed in 24 hours. */
+  /** Deposits one wallet may have relayed in 24 hours. */
   moneyRateLimit: number;
   /** How often the payout keeper pays providers' earnings and the treasury's accruals. */
   payoutIntervalMs: number;
@@ -446,10 +452,9 @@ export const NUMERIC = {
   // Jobs one wallet may post for one model in 24 hours. `0`, the default, is no
   // limit. The ceiling is past anything a wallet posts one job at a time.
   JOB_RATE_LIMIT: { fallback: 0, min: 0, max: 1_000_000 },
-  // Deposits plus withdrawals one wallet may have relayed in 24 hours. Never
-  // unlimited: each is a transaction the relayer pays for, and a withdrawal
-  // carries no fee, so a dust balance could otherwise spend the relayer's gas
-  // one withdrawal at a time. 24 is one an hour; the ceiling is one a minute.
+  // Deposits one wallet may have relayed in 24 hours. Never unlimited: each is
+  // a transaction the relayer pays for. 24 is one an hour; the ceiling is one a
+  // minute.
   MONEY_RATE_LIMIT: { fallback: 24, min: 1, max: 1440 },
   // How often providers' earnings and the treasury's accruals are paid out. A
   // day by default: each payout is one relayed transaction the relayer pays for.
@@ -802,6 +807,50 @@ function loadCorsOrigins(env: Env): string[] {
 }
 
 /**
+ * The authorities viem's `createSiweMessage` accepts as `domain` — a dotted
+ * name, an IPv4 address or `localhost`, each with an optional port. Restated
+ * from viem 2.57.2 `utils/siwe/createSiweMessage.ts:172-176` (checked at :66),
+ * which does not export them: the sign-in text is rebuilt with that function, so
+ * a domain it refuses can never sign anybody in.
+ */
+const SIWE_DOMAIN = [
+  /^([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}(:[0-9]{1,5})?$/,
+  /^(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)(:[0-9]{1,5})?$/,
+  /^localhost(:[0-9]{1,5})?$/,
+];
+
+/**
+ * `SIWX_DOMAINS`: comma-separated `host[:port]` authorities, at least one.
+ *
+ * Each entry must be the form `URL.host` gives it (lower case, no scheme, no
+ * path, no default port) and one {@link SIWE_DOMAIN} admits, which refuses a
+ * single-label host such as a bare compose service name.
+ */
+function loadSiwxDomains(env: Env): string[] {
+  const domains = (read(env, "SIWX_DOMAINS") ?? "")
+    .split(",")
+    .map((domain) => domain.trim())
+    .filter((domain) => domain !== "");
+  if (domains.length === 0) throw new Error("SIWX_DOMAINS is required");
+
+  for (const domain of domains) {
+    let host: string | null = null;
+    try {
+      host = new URL(`https://${domain}`).host;
+    } catch {
+      // reported below
+    }
+    if (host !== domain || !SIWE_DOMAIN.some((rule) => rule.test(domain))) {
+      throw new Error(
+        `SIWX_DOMAINS entry "${domain}" is not a sign-in domain: expected a lower-case ` +
+          'host[:port] with a dotted name, an IPv4 address or localhost, such as "api.vorq.co".',
+      );
+    }
+  }
+  return domains;
+}
+
+/**
  * The address book's two spellings, and where each belongs.
  *
  * `ADDRESSES_FILE` is what a devnet boot publishes and what the harnesses point
@@ -942,6 +991,7 @@ export function loadConfig(env: Env = process.env): Config {
     blockTimeMs: integer(env, "BLOCK_TIME_MS"),
     port: integer(env, "PORT"),
     corsOrigins: loadCorsOrigins(env),
+    siwxDomains: loadSiwxDomains(env),
     readyLagBlocks: integer(env, "READY_LAG_BLOCKS"),
     pinS3: loadS3(env),
     maxBlobBytes: integer(env, "MAX_BLOB_BYTES"),

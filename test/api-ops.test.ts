@@ -22,6 +22,7 @@ import type { Indexer, IndexerStatus } from "../src/index/indexer.js";
 import { cidForBytes } from "../src/pin/cid.js";
 import { MAX_CID_CHARS } from "../src/pin/pinner.js";
 import {
+  ADDRESSES,
   bareRevert,
   refusedBroadcast,
   RELAYER_KEY,
@@ -33,8 +34,10 @@ import {
   type Simulate,
   type StubChain,
 } from "./support/stub-chain.js";
+import { bytesOf, SIGNER, signIn } from "./support/siwx.js";
 import { externallyMintedCid, startStubStore, type StubStore } from "./support/stub-store.js";
 import { EIP712_NAMES } from "../src/orders.js";
+import { ERC1271_GAS_MARGIN } from "../src/chain/owner-sig.js";
 
 /**
  * `POST /evm/ops` — the one op door.
@@ -60,10 +63,11 @@ const provider = privateKeyToAccount(`0x${"44".repeat(32)}`);
 const stranger = privateKeyToAccount(`0x${"55".repeat(32)}`);
 
 const PROVIDER_ID = 5n;
-const SESSION = "vorq_sess_0123456789abcdef0123456789abcdef";
+/** The sign-in every request here carries: {@link SIGNER}, who is not the provider. */
+const SESSION = await signIn(SIGNER, { chainId: ADDRESSES.chainId });
 
 /** The address behind {@link SESSION}, and the owner of every upload it made. */
-const SESSION_ADDRESS = Buffer.alloc(20, 0x77);
+const SESSION_ADDRESS = bytesOf(SIGNER);
 
 /**
  * The cid of a `result` upload a settle references instead of inlining.
@@ -182,7 +186,7 @@ interface DbOptions {
 }
 
 /**
- * The reads the op door makes of the store: the session behind the bearer, the
+ * The reads the op door makes of the store: the
  * registry id behind the recovered signer, and — for a settle that references an
  * upload — the `files` row behind its cid.
  *
@@ -226,23 +230,6 @@ function stubDb(options: DbOptions = {}): Db {
     }
     // Reconcile-on-refusal's update; its chain read is unstubbed and swallowed.
     if (text.includes("UPDATE jobs SET state = $2")) return { rows: [], rowCount: 0 };
-    if (text.includes("FROM sessions")) {
-      const token = params?.[0];
-      return {
-        rows:
-          token === SESSION
-            ? [
-                {
-                  token: SESSION,
-                  address: SESSION_ADDRESS,
-                  role: "provider",
-                  provider_id: PROVIDER_ID,
-                  expires_at: 4_102_444_800n,
-                },
-              ]
-            : [],
-      };
-    }
     if (text.includes("FROM providers")) {
       const operator = params?.[0] as Buffer;
       const found = operators.get(`0x${operator.toString("hex")}`.toLowerCase());
@@ -516,11 +503,15 @@ describe("POST /evm/ops", () => {
     return { server: app, stub };
   }
 
-  const push = (server: FastifyInstance, payload: unknown, token: string | null = SESSION) =>
+  const push = (
+    server: FastifyInstance,
+    payload: unknown,
+    token: Record<string, string> | null = SESSION,
+  ) =>
     server.inject({
       method: "POST",
       url: "/evm/ops",
-      headers: token === null ? {} : { authorization: `Bearer ${token}` },
+      headers: token ?? {},
       payload: payload as Record<string, unknown>,
     });
 
@@ -579,10 +570,10 @@ describe("POST /evm/ops", () => {
     expect(stub.broadcasts).toHaveLength(1);
   });
 
-  it("relays an op signed by a provider other than the session holder", async () => {
-    // The session is a transport gate and nothing more: authority is the op
+  it("relays an op signed by a provider other than the signed-in address", async () => {
+    // The sign-in is a transport gate and nothing more: authority is the op
     // signature, which the contracts verify. Refusing this would imply the
-    // session carried an authority it does not have — and, worse, would suggest
+    // sign-in carried an authority it does not have — and, worse, would suggest
     // that holding one *is* authority, which is the property that must never be
     // true.
     const { server, stub } = build();
@@ -1048,7 +1039,7 @@ describe("POST /evm/ops", () => {
     expect(stub.broadcasts).toEqual([]);
   });
 
-  it("401s a request with no session, before it looks at the chain at all", async () => {
+  it("401s a request with no sign-in, before it looks at the chain at all", async () => {
     const { server, stub } = build();
     const issuedAt = now();
 
@@ -1065,7 +1056,7 @@ describe("POST /evm/ops", () => {
     expect(res.statusCode).toBe(401);
     expect(res.json().error).toMatchObject({
       type: "authentication_error",
-      code: "invalid_session",
+      code: "invalid_sign_in",
     });
     expect(stub.simulated).toEqual([]);
     expect(stub.broadcasts).toEqual([]);
@@ -1325,9 +1316,9 @@ describe("POST /evm/ops", () => {
     const estimates = stub.requests.filter((r) => r.method === "eth_estimateGas");
     expect(estimates).toHaveLength(1);
     expect((estimates[0]?.params as unknown[])[1]).toBe("0x3eb");
-    // The stub estimates 200 000; the broadcast carries exactly that rather
-    // than estimating again at `latest`.
-    expect(stub.relayedGas).toEqual([200_000n]);
+    // The stub estimates 200 000; the broadcast carries that rather than
+    // estimating again at `latest`, plus the owner's ERC-1271 stipend margin.
+    expect(stub.relayedGas).toEqual([200_000n + ERC1271_GAS_MARGIN]);
   });
 
   it("relays a registry op that clears its floor", async () => {
@@ -1349,6 +1340,8 @@ describe("POST /evm/ops", () => {
     expect(decoded.args?.[0]).toBe(BOX_KEY);
     expect(decoded.args?.[1]).toBe("0xdeadbeef");
     expect(decoded.args?.[2]).toBe(issuedAt);
+    // No owner signature in a registry op: the estimate, unpadded.
+    expect(stub.relayedGas).toEqual([200_000n]);
   });
 
   // -- serialization per job_id ---------------------------------------------
@@ -2320,7 +2313,7 @@ describe("POST /evm/ops", () => {
     const res = await server.inject({
       method: "POST",
       url: "/evm/ops",
-      headers: { authorization: `Bearer ${SESSION}`, "content-type": "application/json" },
+      headers: { ...SESSION, "content-type": "application/json" },
       payload: oversized,
     });
 
@@ -2458,7 +2451,7 @@ describe("POST /evm/ops", () => {
     });
   });
 
-  it("401s a malformed body with no session: the gate answers before the shape", async () => {
+  it("401s a malformed body with no sign-in: the gate answers before the shape", async () => {
     const { server } = build();
 
     const res = await push(server, { op: "claim", job_id: "0x01" }, null);

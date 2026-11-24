@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { formatUsd } from "../src/money.js";
 import { keccak256, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { batchWorkerTick, holdBatch, type BatchWorkerDeps } from "../src/batches/worker.js";
 import { openDb, type Db } from "../src/db/db.js";
 import { commitmentOf, CONTAINER_TAG, SEED_WRAP_BYTES } from "../src/container.js";
@@ -10,7 +10,7 @@ import { holdOrder } from "../src/match/held.js";
 import { EIP712_NAMES, feeOf } from "../src/orders.js";
 import { pinnerFor, type Pinner, put } from "../src/pin/pinner.js";
 import { startStubStore, type StubStore } from "./support/stub-store.js";
-import { stubChain, testConfig, type StubChain } from "./support/stub-chain.js";
+import { stubChain, testConfig, unreachableEndpoint, type StubChain } from "./support/stub-chain.js";
 
 /**
  * The batch worker's holding pass: split the input file, file one container per
@@ -61,6 +61,7 @@ describe.skipIf(!TEST_DATABASE_URL)("the batch worker's holding pass", () => {
 
   const orderTypes = {
     Order: [
+      { name: "owner", type: "address" },
       { name: "c", type: "bytes32" },
       { name: "modelId", type: "uint32" },
       { name: "slaSecs", type: "uint32" },
@@ -138,7 +139,7 @@ describe.skipIf(!TEST_DATABASE_URL)("the batch worker's holding pass", () => {
         domain: orderDomain,
         types: orderTypes,
         primaryType: "Order",
-        message: terms,
+        message: { owner: signer.address, ...terms },
       }),
       ...(options.containerCid === undefined
         ? { container: container.toString("base64") }
@@ -233,9 +234,9 @@ describe.skipIf(!TEST_DATABASE_URL)("the batch worker's holding pass", () => {
   // The chain: two config reads and the owner's balance, nothing relayed
   // -------------------------------------------------------------------------
 
-  function chainWith(options: { tokenBalance?: Record<string, bigint> } = {}): StubChain {
+  function chainWith(options: { tokenBalance?: Record<string, bigint>; exitAt?: bigint } = {}): StubChain {
     return stubChain(config, {
-      views: { gasFee: GAS_FEE, feeBps: FEE_BPS },
+      views: { gasFee: GAS_FEE, feeBps: FEE_BPS, ...(options.exitAt === undefined ? {} : { exitAt: options.exitAt }) },
       tokenBalance: options.tokenBalance,
     });
   }
@@ -476,6 +477,19 @@ describe.skipIf(!TEST_DATABASE_URL)("the batch worker's holding pass", () => {
     }
   });
 
+  it("skips every line of an owner whose withdrawal is pending, filing nothing", async () => {
+    const batchId = await seedBatch([await jsonLine(1), await jsonLine(2)]);
+    const stub = chainWith({ exitAt: 1_800_086_400n });
+    const objects = store.objects.size;
+
+    const outcome = await run(stub, batchId);
+
+    expect(outcome).toEqual(expect.objectContaining({ held: 0, skipped: 2 }));
+    expect((await lineRows(batchId)).map((row) => row.skip_reason)).toEqual(["owner_exiting", "owner_exiting"]);
+    expect(await heldRows()).toEqual([]);
+    expect(store.objects.size).toBe(objects);
+  });
+
   it("counts the owner's other open orders against what the batch can fund", async () => {
     // One order already held for this owner, outside the batch, reserves one
     // line's lock of a two-line balance: only one line of the batch fits.
@@ -660,6 +674,39 @@ describe.skipIf(!TEST_DATABASE_URL)("the batch worker's holding pass", () => {
     // Nothing half-written: a line with no decision is a line the retry re-decides.
     expect(await lineRows(batchId)).toHaveLength(0);
     expect(await heldRows()).toEqual([]);
+  });
+
+  it("keeps what a pass decided when one line's chain read fails, and admits only that line again", async () => {
+    const batchId = await seedBatch([await jsonLine(1), await jsonLine(2), "{ not json", await jsonLine(4)]);
+
+    // The owner's code read — the first chain read of a line's signature check —
+    // fails once, for whichever line asks second.
+    const failing = chainWith();
+    const getCode = failing.chain.publicClient.getCode.bind(failing.chain.publicClient);
+    let reads = 0;
+    vi.spyOn(failing.chain.publicClient, "getCode").mockImplementation(async (args) => {
+      reads += 1;
+      if (reads === 2) throw unreachableEndpoint();
+      return getCode(args);
+    });
+    await expect(run(failing, batchId)).rejects.toThrow();
+
+    // Two lines held, the malformed one skipped, one undecided; still validating.
+    const first = await lineRows(batchId);
+    expect(first).toHaveLength(3);
+    expect(first.find((row) => Number(row.line_no) === 3)?.skip_reason).toBe("invalid_json");
+    expect(await heldRows()).toHaveLength(2);
+    expect((await batchRow(batchId)).status).toBe("validating");
+
+    const again = chainWith();
+    const outcome = await run(again, batchId);
+
+    // Only the undecided line is admitted, so only its signature is checked.
+    expect(again.requests.filter((r) => r.method === "eth_getCode")).toHaveLength(1);
+    expect(outcome).toEqual({ batchId, held: 1, skipped: 0 });
+    expect((await lineRows(batchId)).map((row) => Number(row.line_no))).toEqual([1, 2, 3, 4]);
+    expect(await heldRows()).toHaveLength(3);
+    expect((await batchRow(batchId)).status).toBe("in_progress");
   });
 
   it("skips a batch that is not validating", async () => {

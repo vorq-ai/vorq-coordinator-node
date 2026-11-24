@@ -4,11 +4,11 @@ import { Type } from "typebox";
 import { commitmentStream, ContainerError } from "../../container.js";
 import type { Queryable } from "../../db/db.js";
 import { pinnerFor } from "../../pin/pinner.js";
-import { sessionGate, sessionOf, type App, type RouteDeps } from "../deps.js";
+import { signInGate, signerOf, type App, type RouteDeps } from "../deps.js";
 import { ApiError, badRequest } from "../errors.js";
 import { throughPinner } from "../pin-failure.js";
 import { discardFile, multipartScope, readFields, streamFile, type FormHead } from "../multipart.js";
-import { BEARER, errors } from "../schemas/common.js";
+import { SIGN_IN, errors } from "../schemas/common.js";
 
 /**
  * `/v1/files` — the upload door, and the answer to Q26.
@@ -228,7 +228,7 @@ const FileId = Type.Object({ file_id: Type.String() });
 
 export function fileRoutes(app: App, deps: RouteDeps): void {
   const pinner = pinnerFor(deps.config, deps.db);
-  const gate = sessionGate(deps.db);
+  const gate = signInGate(deps);
 
   multipartScope(app, deps.config.maxBlobBytes, (scope) => {
     scope.post(
@@ -242,7 +242,7 @@ export function fileRoutes(app: App, deps: RouteDeps): void {
             "multipart/form-data, fields first and the file last. The bytes are streamed to " +
             "storage, never held; an `input` upload is committed to as it streams, so a job can " +
             "name it by cid.",
-          security: BEARER,
+          security: SIGN_IN,
           response: { 200: FileObjectSchema, ...errors(400, 401, 413, 503) },
         },
         config: {
@@ -253,7 +253,7 @@ export function fileRoutes(app: App, deps: RouteDeps): void {
         },
       },
       async (request, reply) => {
-      const session = sessionOf(request);
+      const signer = signerOf(request);
 
       // Fields first, file last — the rule every byte-carrying door reads by
       // (`api/multipart.ts`). `purpose` is decided before the first byte of the
@@ -399,7 +399,7 @@ export function fileRoutes(app: App, deps: RouteDeps): void {
          RETURNING ${FILE_COLUMNS}`,
         [
           fileId,
-          session.address,
+          signer,
           purpose,
           filename,
           bytes,
@@ -422,10 +422,10 @@ export function fileRoutes(app: App, deps: RouteDeps): void {
    * standing between one client's batch input and another's.
    */
   const ownedFile = async (request: FastifyRequest, fileId: string): Promise<FileRow> => {
-    const session = sessionOf(request);
+    const signer = signerOf(request);
     const { rows } = await deps.db.query<FileRow>(
       `SELECT ${FILE_COLUMNS} FROM files WHERE file_id = $1 AND owner = $2`,
-      [fileId, session.address],
+      [fileId, signer],
     );
     const row = rows[0];
     if (row === undefined) throw new ApiError(404, "not_found", `No such file: ${fileId}`);
@@ -439,7 +439,7 @@ export function fileRoutes(app: App, deps: RouteDeps): void {
       schema: {
         tags: ["files"],
         summary: "Read a file's metadata",
-        security: BEARER,
+        security: SIGN_IN,
         params: FileId,
         response: { 200: FileObjectSchema, ...errors(401, 404) },
       },
@@ -455,7 +455,7 @@ export function fileRoutes(app: App, deps: RouteDeps): void {
         tags: ["files"],
         summary: "Download a file's bytes",
         description: "`application/jsonl` for a batch file, `application/octet-stream` otherwise.",
-        security: BEARER,
+        security: SIGN_IN,
         params: FileId,
         response: {
           200: Type.String({ format: "binary", description: "The bytes." }),

@@ -5,7 +5,7 @@ description: Publish a provider's prices to the AskRegistry with a signed snapsh
 
 An ask is a provider's price for one model at one SLA. Asks are published on chain in a signed **snapshot**. Each quote in it sets the price for its `(model_id, sla)` pair; pairs the snapshot does not name keep their current price. Quotes name a provider as a candidate only for orders that clear one of its asks.
 
-You need a [session](./authenticate-with-a-wallet.md). The coordinator relays the snapshot and pays the gas.
+You need a [sign-in](./authenticate-with-a-wallet.md). The coordinator relays the snapshot and pays the gas.
 
 ## 1. Build the snapshot
 
@@ -34,7 +34,7 @@ Sign `AskSnapshot` with your provider wallet, in the `VORQ Asks` domain (version
 
 ```sh
 curl -s -X PUT "$VORQ/evm/asks" \
-  -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -H "sign-in-with-x: $SIWX" -H 'content-type: application/json' \
   -d "{\"snapshot\": $(cat snapshot.json), \"signature\": \"$ASK_SIG\"}"
 ```
 

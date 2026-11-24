@@ -43,16 +43,33 @@ export const Hex = (maxBytes: number, o?: Options) =>
 
 /**
  * A 65-byte secp256k1 signature — the only length the contracts' `_recover`
- * accepts, and a bound rather than a formality: an order signature is stored on
- * its held row and relayed in `claim`, so an unbounded one is storage and gas
- * spent on a signature the chain refuses. A 64-byte EIP-2098 compact form is
- * refused.
+ * accepts for a provider's key. A 64-byte EIP-2098 compact form is refused.
  */
 export const Sig65 = (o?: Options) =>
   Type.String({
     pattern: "^0x[0-9a-fA-F]{130}$",
     ...opts({ message: "must be 65 bytes of 0x-prefixed hex" }, o),
   });
+
+/**
+ * The longest client (owner) signature this node takes, in bytes.
+ *
+ * An owner with code signs through ERC-1271, and its signature is whatever the
+ * wallet defines. The longest in use is a Coinbase Smart Wallet passkey's
+ * WebAuthn assertion (authenticatorData, clientDataJSON with the origin and the
+ * base64url challenge, r and s, ABI-encoded inside the wallet's wrapper): 640
+ * bytes, 736 with the extra key Chrome adds to clientDataJSON. A Safe needs 65
+ * bytes per owner, and `SigCheck.ERC1271_GAS` runs out before 896 bytes of them.
+ * The bound is what a held order stores and what `claim` carries in calldata,
+ * where every byte is gas the relayer pays out of the job's fixed `gasFee`.
+ */
+export const MAX_OWNER_SIG_BYTES = 896;
+
+/**
+ * An owner's signature — an order, a cancel, a deposit authorization: 65 bytes
+ * from a key, or up to {@link MAX_OWNER_SIG_BYTES} from a contract wallet. Provider ops, asks and the handover keep {@link Sig65}.
+ */
+export const OwnerSig = (o?: Options) => Hex(MAX_OWNER_SIG_BYTES, o);
 
 /** A 32-byte X25519 public key as 64 hex characters, no `0x`. */
 export const HexBare32 = (o?: Options) =>
@@ -154,4 +171,5 @@ export const ErrorEnvelope = Type.Object(
 export const errors = (...statuses: number[]) =>
   Object.fromEntries(statuses.map((status) => [status, ErrorEnvelope]));
 
-export const BEARER = [{ bearerAuth: [] }];
+/** The `security` of a route gated on a `SIGN-IN-WITH-X` header. */
+export const SIGN_IN = [{ signInWithX: [] }];

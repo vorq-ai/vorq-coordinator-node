@@ -75,7 +75,7 @@ const RETRYABLE: Record<ErrorType, boolean> = {
 /**
  * `invalid_request` is spelled `invalid_request_error` on the wire, and
  * `authentication` `authentication_error`. The emulator used OpenAI's vocabulary
- * for the client-facing surface and the provider SDK's handshake is written
+ * for the client-facing surface and the provider SDK is written
  * against it; the others are VORQ's own.
  */
 const WIRE_TYPE: Record<ErrorType, string> = {

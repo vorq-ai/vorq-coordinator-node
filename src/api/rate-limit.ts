@@ -34,15 +34,15 @@ export function jobLimiter(limit: number, now: () => number = Date.now): JobLimi
 }
 
 /**
- * The same daily bound on relayed deposits and withdrawals, one count per wallet
- * for both: each is a transaction the relayer pays for, and a withdrawal carries
- * no fee that repays it. Call it with `0n` for the model; the count is per wallet.
+ * The daily bound on relayed deposits, one count per wallet: each is a
+ * transaction the relayer pays for. Call it with `0n` for the model; the count is
+ * per wallet.
  */
 export function moneyLimiter(limit: number, now: () => number = Date.now): JobLimiter {
   return slotLimiter(
     limit,
     () =>
-      `this wallet has had ${limit} deposits and withdrawals relayed in the last 24 hours, ` +
+      `this wallet has had ${limit} deposits relayed in the last 24 hours, ` +
       "which is this node's limit",
     now,
   );

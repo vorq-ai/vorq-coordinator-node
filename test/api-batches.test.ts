@@ -2,10 +2,10 @@ import { randomBytes } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { buildApp } from "../src/api/app.js";
-import { createSession } from "../src/api/sessions.js";
 import { openDb, type Db } from "../src/db/db.js";
 import type { Indexer, IndexerStatus } from "../src/index/indexer.js";
-import { testConfig } from "./support/stub-chain.js";
+import { bytesOf, encodeSignIn, OTHER, SIGNER, signInPayload } from "./support/siwx.js";
+import { ADDRESSES, testConfig } from "./support/stub-chain.js";
 
 /**
  * `/v1/batches` — create, read, list, cancel.
@@ -26,8 +26,8 @@ import { testConfig } from "./support/stub-chain.js";
 const TEST_DATABASE_URL = process.env.TEST_DATABASE_URL;
 const TEST_SCHEMA = "vorq_batches_test";
 
-const OWNER = Buffer.alloc(20, 0xc3);
-const STRANGER = Buffer.alloc(20, 0xd4);
+const OWNER = bytesOf(SIGNER);
+const STRANGER = bytesOf(OTHER);
 const CURSOR_BLOCK = 4242n;
 
 /** Chain job states, as `0001_init.sql` numbers them. */
@@ -60,7 +60,7 @@ describe.skipIf(!TEST_DATABASE_URL)("/v1/batches", () => {
   let token: string;
   let strangerToken: string;
 
-  const auth = (bearer = token) => ({ authorization: `Bearer ${bearer}` });
+  const auth = (bearer = token) => ({ "sign-in-with-x": bearer });
 
   const create = (body: Record<string, unknown>, bearer = token) =>
     app.inject({ method: "POST", url: "/v1/batches", headers: auth(bearer), payload: body });
@@ -178,7 +178,7 @@ describe.skipIf(!TEST_DATABASE_URL)("/v1/batches", () => {
   });
 
   beforeEach(async () => {
-    for (const table of ["batch_lines", "batches", "files", "jobs", "sessions"]) {
+    for (const table of ["batch_lines", "batches", "files", "jobs"]) {
       await db.query(`DELETE FROM ${table}`);
     }
     await db.query(
@@ -186,8 +186,8 @@ describe.skipIf(!TEST_DATABASE_URL)("/v1/batches", () => {
         "ON CONFLICT (id) DO UPDATE SET block_number = EXCLUDED.block_number",
       [CURSOR_BLOCK],
     );
-    token = (await createSession(db, OWNER, "client", null)).token;
-    strangerToken = (await createSession(db, STRANGER, "client", null)).token;
+    token = encodeSignIn(await signInPayload(SIGNER, { chainId: ADDRESSES.chainId }));
+    strangerToken = encodeSignIn(await signInPayload(OTHER, { chainId: ADDRESSES.chainId }));
   });
 
   // -------------------------------------------------------------------------
@@ -224,7 +224,7 @@ describe.skipIf(!TEST_DATABASE_URL)("/v1/batches", () => {
       expect(created.expires_at - created.created_at).toBe(3600);
     });
 
-    it("refuses a create with no session", async () => {
+    it("refuses a create with no valid sign-in", async () => {
       expect((await create(await body(), "not-a-token")).statusCode).toBe(401);
     });
 

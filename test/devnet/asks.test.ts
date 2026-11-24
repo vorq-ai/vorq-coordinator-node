@@ -122,7 +122,7 @@ describe("asks end to end", () => {
     await waitForReady(node);
 
     const provider = providerAccount();
-    const session = await openSession(node, provider, "provider");
+    const session = await openSession(node, provider);
     const { chainId, askRegistry } = node.config.addresses;
 
     // The floor is `max(stored, chain)` (R11), and the chain's is what survives a
@@ -196,7 +196,7 @@ describe("asks end to end", () => {
 
   it("is an upsert, not a replace: an omitted slot stands and rate_out=0 drops it (R35)", async () => {
     const provider = providerAccount();
-    const session = await openSession(node, provider, "provider");
+    const session = await openSession(node, provider);
     const { chainId, askRegistry } = node.config.addresses;
 
     const chainFloor = (await node.chain.publicClient.readContract({

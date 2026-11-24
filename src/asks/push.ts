@@ -115,7 +115,7 @@ export const ASK_SNAPSHOT_TYPES = {
   ],
 } as const;
 
-/** The AskRegistry's own v2 domain. Never the session domain, never JobRegistry's. */
+/** The AskRegistry's own v2 domain. Never JobRegistry's. */
 export interface AskDomain {
   name: typeof EIP712_NAMES.ask;
   version: "2";
@@ -129,10 +129,7 @@ export interface AskDomain {
  * constructor over `address(this)`).
  *
  * Naming the JobRegistry here would recover a different address from the same
- * bytes and refuse every honest push with a `403` — and naming the session
- * domain (`VORQ Session`/`1`/chainId 1, no verifying contract) would make a captured
- * login replayable as an ask push. The domain separation is the whole of that
- * defence.
+ * bytes and refuse every honest push with a `403`.
  */
 export function askDomain(chainId: number, askRegistry: Address): AskDomain {
   return { name: EIP712_NAMES.ask, version: "2", chainId, verifyingContract: askRegistry };

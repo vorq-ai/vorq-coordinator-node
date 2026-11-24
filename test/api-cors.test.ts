@@ -50,6 +50,7 @@ const config = (corsOrigins: string[]): Config => ({
   blockTimeMs: 60_000,
   port: 8402,
   corsOrigins,
+  siwxDomains: ["api.vorq.test"],
   readyLagBlocks: 30,
   maxBlobBytes: MAX_BLOB_BYTES,
   fileRetentionSeconds: 2_592_000,
@@ -154,7 +155,7 @@ describe("CORS", () => {
     // What does separate them is a **simple** request to an ungated route. The
     // cors hooks themselves are encapsulated, so under either misplacement they
     // never run for `/healthz`, `/readyz`, or any of the doors registered on the
-    // root instance — the session, relay, ops, post, file, ask and escrow routes
+    // root instance — the relay, ops, post, file, ask and escrow routes
     // all of which a browser calls. That is the real damage of misplacement, and
     // it is what the last assertion here pins. Without it the second
     // misplacement surfaces only as test 3 failing on a missing
@@ -235,10 +236,10 @@ describe("CORS", () => {
       url: "/v1/files",
       headers: { origin: ALLOWED, "access-control-request-method": "POST" },
     });
-    // `authorization` for the session token, `content-type` for both the JSON
+    // `sign-in-with-x` for the sign-in, `content-type` for both the JSON
     // bodies and the multipart of POST /v1/files.
     const allowed = String(res.headers["access-control-allow-headers"]).split(/\s*,\s*/);
-    expect(allowed).toEqual(["authorization", "content-type"]);
+    expect(allowed).toEqual(["sign-in-with-x", "content-type"]);
     expect(res.headers["access-control-allow-methods"]).toContain("POST");
     // Ten minutes, and asserted because it is otherwise invisible: a browser
     // silently re-preflighting every request is a latency regression no
@@ -284,8 +285,8 @@ describe("CORS", () => {
   });
 
   it("never sends Access-Control-Allow-Credentials: no cookie is used anywhere", async () => {
-    // A deliberate choice, not an omission. The session token is an
-    // `Authorization` header the client sets itself; credentialed mode buys
+    // A deliberate choice, not an omission. The sign-in is a
+    // `SIGN-IN-WITH-X` header the client sets itself; credentialed mode buys
     // nothing here and forecloses a future wildcard. Turning it on is its own
     // review.
     const server = build([ALLOWED]);

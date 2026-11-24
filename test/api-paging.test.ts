@@ -47,6 +47,7 @@ const config = (): Config => ({
   // No browser calls a node under test. Spec 02: an empty list registers no
   // CORS at all, which is the shipped default.
   corsOrigins: [],
+  siwxDomains: ["api.vorq.test"],
   maxBlobBytes: MAX_BLOB_BYTES,
   fileRetentionSeconds: 2_592_000,
   pinS3: {

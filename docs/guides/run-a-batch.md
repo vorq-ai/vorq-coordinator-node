@@ -5,7 +5,7 @@ description: Submit many signed orders from one JSONL file and read the per-line
 
 A batch submits many orders from one uploaded JSONL file. Each line becomes its own job, held until a provider claims it; the batch tracks them and writes an output file and an error file when they are all done.
 
-You need a [session](./authenticate-with-a-wallet.md) for the wallet that owns the orders.
+You need a [sign-in](./authenticate-with-a-wallet.md) by the wallet that owns the orders.
 
 ## 1. Write the input file
 
@@ -24,7 +24,7 @@ Each non-blank line is one complete [`POST /v1/jobs`](../reference/client-api.md
 
 ```sh
 curl -s -X POST "$VORQ/v1/files" \
-  -H "authorization: Bearer $TOKEN" \
+  -H "sign-in-with-x: $SIWX" \
   -F purpose=batch \
   -F file=@requests.jsonl | tee upload.json | jq '{id, vorq}'
 ```
@@ -35,7 +35,7 @@ curl -s -X POST "$VORQ/v1/files" \
 
 ```sh
 curl -s -X POST "$VORQ/v1/batches" \
-  -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -H "sign-in-with-x: $SIWX" -H 'content-type: application/json' \
   -d "{\"input_file_id\": \"$(jq -r .id upload.json)\", \"endpoint\": \"/v1/responses\", \"completion_window\": \"24h\"}" \
   | tee batch.json | jq '{id, status}'
 ```
@@ -48,7 +48,7 @@ Lines that use `container_cid` are attached only when the batch is processed, an
 
 ```sh
 curl -s "$VORQ/v1/batches/$(jq -r .id batch.json)" \
-  -H "authorization: Bearer $TOKEN" | jq '{status, request_counts, output_file_id, error_file_id}'
+  -H "sign-in-with-x: $SIWX" | jq '{status, request_counts, output_file_id, error_file_id}'
 ```
 
 `status` goes `validating` → `in_progress` → `finalizing` → `completed`. It becomes `expired` if the window ends first. `request_counts` counts settled lines as `completed` and skipped, cancelled or failed lines as `failed`.
@@ -58,8 +58,8 @@ curl -s "$VORQ/v1/batches/$(jq -r .id batch.json)" \
 When the batch is `completed` (or `expired` / `cancelled`), download the two files:
 
 ```sh
-curl -s "$VORQ/v1/files/$OUTPUT_FILE_ID/content" -H "authorization: Bearer $TOKEN"
-curl -s "$VORQ/v1/files/$ERROR_FILE_ID/content" -H "authorization: Bearer $TOKEN"
+curl -s "$VORQ/v1/files/$OUTPUT_FILE_ID/content" -H "sign-in-with-x: $SIWX"
+curl -s "$VORQ/v1/files/$ERROR_FILE_ID/content" -H "sign-in-with-x: $SIWX"
 ```
 
 Either id is `null` when it would be empty. The output file has one line per settled job, naming its `result_cid`. Results are sealed to you, so fetch each one by its cid from an IPFS gateway. The error file has one line per line that did not complete, with a `code`. See [Batch output files](../reference/client-api.md#batch-output-files).
@@ -67,7 +67,7 @@ Either id is `null` when it would be empty. The output file has one line per set
 ## Cancel a batch
 
 ```sh
-curl -s -X POST "$VORQ/v1/batches/$BATCH_ID/cancel" -H "authorization: Bearer $TOKEN"
+curl -s -X POST "$VORQ/v1/batches/$BATCH_ID/cancel" -H "sign-in-with-x: $SIWX"
 ```
 
 If the batch is still `validating`, none of its lines are held. Lines already held are not touched: an open line stays open until a provider claims it or it expires. To stop those sooner, [cancel each job](./cancel-a-job.md) with your own signature. The batch reads `cancelling` until every line has ended, then `cancelled`.

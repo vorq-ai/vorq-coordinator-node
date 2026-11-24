@@ -11,7 +11,7 @@ import { providerRegistryAbi } from "../src/abi/providerRegistry.js";
  * asserts them for every commit, including hand edits and bad merges.
  */
 const EXPECTED_ENTRIES = {
-  jobRegistry: 84,
+  jobRegistry: 87,
   providerRegistry: 55,
   askRegistry: 14,
 } as const;
@@ -28,7 +28,7 @@ describe("vendored ABIs", () => {
 
   it("expose the JobRegistry surface the indexer and relayer depend on", () => {
     expect(names(jobRegistryAbi, "event")).toEqual(
-      expect.arrayContaining(["Posted", "Claimed", "Settled", "Ended"]),
+      expect.arrayContaining(["Posted", "Claimed", "Settled", "Ended", "WithdrawRequested", "Withdrawn"]),
     );
     expect(names(jobRegistryAbi, "function")).toEqual(
       expect.arrayContaining([
@@ -39,6 +39,7 @@ describe("vendored ABIs", () => {
         "reclaim",
         "deposit",
         "withdraw",
+        "exitAt",
         "payProvider",
         "payTreasury",
         "payRelayer",

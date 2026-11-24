@@ -1,11 +1,9 @@
 import type { FastifyInstance } from "fastify";
 import { toFunctionSelector } from "viem";
-import { privateKeyToAccount } from "viem/accounts";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
 import { buildApp } from "../src/api/app.js";
-import { openDb, type Db } from "../src/db/db.js";
+import type { Db } from "../src/db/db.js";
 import type { Indexer, IndexerStatus } from "../src/index/indexer.js";
-import { sessionDomain } from "../src/api/routes/auth.js";
 import {
   bareRevert,
   refusedCall,
@@ -16,17 +14,11 @@ import {
 } from "./support/stub-chain.js";
 
 /**
- * The self-submission door and the handshake that guards the rest.
+ * The chain-backed doors.
  *
  * Everything here talks to a canned JSON-RPC endpoint (`test/support/stub-chain.ts`),
- * so the suite reaches no chain — the Global Constraint that `npm test` is
- * network-free is about chain access, and a local Postgres is not that (R25).
- * The handshake half needs a database and takes `describe.skipIf`; the chain
- * half needs none and runs in every `npm test`.
+ * so the suite reaches no chain and needs no database.
  */
-const TEST_DATABASE_URL = process.env.TEST_DATABASE_URL;
-
-const TEST_SCHEMA = "vorq_relay_test";
 
 const stubIndexer = (): Indexer => ({
   coldStart: async () => undefined,
@@ -235,6 +227,8 @@ describe("chain-backed routes", () => {
     ["NotDesignated", {}, { designated: 9n }],
     // Both read from the chain (R21), never from the SQL pair `/evm/providers` computes.
     ["AtCapacity", { activeJobs: 8, effectiveCap: 8 }, {}],
+    // `_lock` refuses an owner whose withdrawal is pending before its balance.
+    ["OwnerExiting", { exitAt: 1_800_086_400n, balanceOf: 0n }, {}],
     // `claim` locks the live gas fee; the client accepted the quoted one.
     ["GasFeeChanged", { gasFee: 30_001n }, {}],
     ["InsufficientDeposit", { balanceOf: 30_211n }, {}],
@@ -334,301 +328,4 @@ describe("chain-backed routes", () => {
     // deciding the job is unclaimable forever.
     expect(res.headers["x-vorq-retryable"]).toBe("true");
   });
-});
-
-// ---------------------------------------------------------------------------
-// The handshake
-// ---------------------------------------------------------------------------
-
-describe.skipIf(!TEST_DATABASE_URL)("session handshake", () => {
-  let db: Db;
-  let app: FastifyInstance;
-
-  const SESSION_TYPES = {
-    VorqSession: [
-      { name: "address", type: "address" },
-      { name: "nonce", type: "string" },
-    ],
-  } as const;
-
-  /** Two throwaway scalars. Neither has ever held value on any chain. */
-  const wallet = privateKeyToAccount(`0x${"22".repeat(32)}`);
-  const impostor = privateKeyToAccount(`0x${"33".repeat(32)}`);
-
-  const signSession = (account: typeof wallet, address: string, nonce: string) =>
-    account.signTypedData({
-      domain: sessionDomain(testConfig().addresses.chainId),
-      types: SESSION_TYPES,
-      primaryType: "VorqSession",
-      message: { address: address as `0x${string}`, nonce },
-    });
-
-  const getNonce = async (address: string): Promise<string> => {
-    const res = await app.inject({ method: "GET", url: `/auth/nonce?address=${address}` });
-    expect(res.statusCode).toBe(200);
-    return res.json().nonce;
-  };
-
-  beforeAll(async () => {
-    const options = encodeURIComponent(`-c search_path=${TEST_SCHEMA}`);
-    const url = TEST_DATABASE_URL as string;
-    db = openDb(`${url}${url.includes("?") ? "&" : "?"}options=${options}`);
-    await db.query(`DROP SCHEMA IF EXISTS ${TEST_SCHEMA} CASCADE`);
-    await db.query(`CREATE SCHEMA ${TEST_SCHEMA}`);
-    await db.migrate();
-
-    const config = testConfig();
-    const stub = stubChain(config, { views: { idOf: 0 } });
-    app = buildApp({ db, indexer: stubIndexer(), config, chain: stub.chain });
-  });
-
-  afterAll(async () => {
-    await app?.close();
-    await db.query(`DROP SCHEMA IF EXISTS ${TEST_SCHEMA} CASCADE`);
-    await db.close();
-  });
-
-  beforeEach(async () => {
-    for (const table of ["sessions", "nonces", "providers"]) await db.query(`DELETE FROM ${table}`);
-  });
-
-  it("mints a nonce with a 300 s TTL and trades a signature for a session", async () => {
-    const before = Math.floor(Date.now() / 1000);
-    const res = await app.inject({
-      method: "GET",
-      url: `/auth/nonce?address=${wallet.address}`,
-    });
-    const { nonce, expires_at: expiresAt } = res.json();
-
-    expect(nonce).toMatch(/^[0-9a-f]{32}$/);
-    // A JSON **number**, like every integer on the wire.
-    expect(typeof expiresAt).toBe("number");
-    expect(expiresAt).toBeGreaterThanOrEqual(before + 300);
-    expect(expiresAt).toBeLessThanOrEqual(before + 302);
-
-    const session = await app.inject({
-      method: "POST",
-      url: "/auth/session",
-      payload: {
-        address: wallet.address,
-        nonce,
-        signature: await signSession(wallet, wallet.address, nonce),
-      },
-    });
-
-    expect(session.statusCode).toBe(200);
-    const body = session.json();
-    expect(body.token).toMatch(/^vorq_sess_[0-9a-f]{32}$/);
-    expect(typeof body.expires_at).toBe("number");
-    expect(body.expires_at).toBeGreaterThanOrEqual(before + 86_400);
-    // A client session carries no `provider_id` at all — the emulator's shape,
-    // and the provider SDK reads the field's *absence* as "not a provider".
-    expect(body).not.toHaveProperty("provider_id");
-  });
-
-  it("burns the nonce, so a captured handshake cannot be replayed", async () => {
-    const nonce = await getNonce(wallet.address);
-    const signature = await signSession(wallet, wallet.address, nonce);
-    const payload = { address: wallet.address, nonce, signature };
-
-    expect((await app.inject({ method: "POST", url: "/auth/session", payload })).statusCode).toBe(
-      200,
-    );
-
-    const replay = await app.inject({ method: "POST", url: "/auth/session", payload });
-    expect(replay.statusCode).toBe(400);
-    expect(replay.json().error).toMatchObject({
-      type: "invalid_request_error",
-      param: "nonce",
-    });
-  });
-
-  it("burns the nonce even when the handshake goes on to fail", async () => {
-    // The refusal below is a `403 not_registered`. If the nonce survived it, a
-    // captured provider handshake could be re-sent as a *client* handshake for
-    // the rest of its 300 s TTL — the same signature, a different role.
-    const nonce = await getNonce(wallet.address);
-    const signature = await signSession(wallet, wallet.address, nonce);
-
-    const refused = await app.inject({
-      method: "POST",
-      url: "/auth/session",
-      payload: { address: wallet.address, nonce, signature, role: "provider" },
-    });
-    expect(refused.statusCode).toBe(403);
-    expect(refused.json().error).toMatchObject({ code: "not_registered" });
-
-    const reused = await app.inject({
-      method: "POST",
-      url: "/auth/session",
-      payload: { address: wallet.address, nonce, signature },
-    });
-    expect(reused.statusCode).toBe(400);
-    expect(reused.json().error).toMatchObject({ param: "nonce" });
-  });
-
-  it("refuses a signature produced by any other key", async () => {
-    const nonce = await getNonce(wallet.address);
-
-    const res = await app.inject({
-      method: "POST",
-      url: "/auth/session",
-      payload: {
-        address: wallet.address,
-        nonce,
-        // Signed over the claimed address by a wallet that does not own it.
-        signature: await signSession(impostor, wallet.address, nonce),
-      },
-    });
-
-    expect(res.statusCode).toBe(401);
-    expect(res.json().error).toMatchObject({
-      type: "authentication_error",
-      code: "invalid_signature",
-    });
-    // Nothing was minted.
-    const { rows } = await db.query<{ count: bigint }>("SELECT count(*) AS count FROM sessions");
-    expect(rows[0]?.count).toBe(0n);
-  });
-
-  it("refuses a nonce that was issued to a different address", async () => {
-    const nonce = await getNonce(impostor.address);
-
-    const res = await app.inject({
-      method: "POST",
-      url: "/auth/session",
-      payload: {
-        address: wallet.address,
-        nonce,
-        signature: await signSession(wallet, wallet.address, nonce),
-      },
-    });
-
-    expect(res.statusCode).toBe(401);
-    expect(res.json().error).toMatchObject({ type: "authentication_error" });
-  });
-
-  it("binds a provider session to the registry id from the projection (R14)", async () => {
-    await db.query("INSERT INTO providers (provider_id, operator) VALUES ($1, $2)", [
-      4_294_967_295n,
-      Buffer.from(wallet.address.slice(2), "hex"),
-    ]);
-    const nonce = await getNonce(wallet.address);
-
-    const res = await app.inject({
-      method: "POST",
-      url: "/auth/session",
-      payload: {
-        address: wallet.address,
-        nonce,
-        signature: await signSession(wallet, wallet.address, nonce),
-        role: "provider",
-      },
-    });
-
-    expect(res.statusCode).toBe(200);
-    // A uint32 at its maximum, as a JSON **number**.
-    expect(res.json().provider_id).toBe(4_294_967_295);
-    expect(typeof res.json().provider_id).toBe("number");
-    const { rows } = await db.query<{ role: string; provider_id: bigint }>(
-      "SELECT role, provider_id FROM sessions",
-    );
-    expect(rows[0]).toEqual({ role: "provider", provider_id: 4_294_967_295n });
-  });
-
-  it("400s an unknown role rather than silently defaulting it to client", async () => {
-    const nonce = await getNonce(wallet.address);
-    const res = await app.inject({
-      method: "POST",
-      url: "/auth/session",
-      payload: {
-        address: wallet.address,
-        nonce,
-        signature: await signSession(wallet, wallet.address, nonce),
-        role: "admin",
-      },
-    });
-
-    expect(res.statusCode).toBe(400);
-    expect(res.json().error).toMatchObject({ param: "role" });
-  });
-});
-
-/**
- * **C-1, provoked the way C provoked it: a real socket, a real Postgres, one
- * keypair.**
- *
- * `app.inject()` would have been enough to see the row count here, but R79(b)
- * says a limiter is proved on the wire, and the thing being disproved is a
- * measurement taken on the wire — *400 sessions accepted from ONE keypair at
- * 90/s with no refusal*. So this listens on a loopback port and drives `fetch`
- * at it, handshake after handshake, exactly as the measurement did.
- *
- * The assertion is not "the 33rd handshake fails" — it must not, a client is
- * entitled to a session — but that the **table** stops growing while the door
- * keeps working. That is the difference between a cap and a refusal.
- */
-describe.skipIf(!TEST_DATABASE_URL)("the session table is bounded per address (R68, C-1)", () => {
-  const SCHEMA = "vorq_session_cap_test";
-  const wallet = privateKeyToAccount(`0x${"44".repeat(32)}`);
-  let db: Db;
-  let app: FastifyInstance;
-  let base: string;
-
-  beforeAll(async () => {
-    const options = encodeURIComponent(`-c search_path=${SCHEMA}`);
-    const url = TEST_DATABASE_URL as string;
-    db = openDb(`${url}${url.includes("?") ? "&" : "?"}options=${options}`);
-    await db.query(`DROP SCHEMA IF EXISTS ${SCHEMA} CASCADE`);
-    await db.query(`CREATE SCHEMA ${SCHEMA}`);
-    await db.migrate();
-
-    const config = testConfig();
-    const stub = stubChain(config, { views: { idOf: 0 } });
-    app = buildApp({ db, indexer: stubIndexer(), config, chain: stub.chain });
-    await app.listen({ port: 0, host: "127.0.0.1" });
-    const { port } = app.server.address() as { port: number };
-    base = `http://127.0.0.1:${port}`;
-  });
-
-  afterAll(async () => {
-    await app?.close();
-    await db.query(`DROP SCHEMA IF EXISTS ${SCHEMA} CASCADE`);
-    await db.close();
-  });
-
-  /** One complete handshake over the wire. Returns the HTTP status. */
-  async function handshake(): Promise<number> {
-    const minted = await fetch(`${base}/auth/nonce?address=${wallet.address}`);
-    const { nonce, chain_id } = (await minted.json()) as { nonce: string; chain_id: number };
-    const signature = await wallet.signTypedData({
-      domain: sessionDomain(chain_id),
-      types: { VorqSession: [{ name: "address", type: "address" }, { name: "nonce", type: "string" }] },
-      primaryType: "VorqSession",
-      message: { address: wallet.address, nonce },
-    });
-    const session = await fetch(`${base}/auth/session`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ address: wallet.address, nonce, signature }),
-    });
-    return session.status;
-  }
-
-  it("holds one keypair to 32 live sessions however many it asks for", async () => {
-    const statuses: number[] = [];
-    for (let i = 0; i < 40; i += 1) statuses.push(await handshake());
-
-    // Every one succeeded: the cap evicts this address's oldest, it does not
-    // start refusing a caller that is using the API correctly.
-    expect(new Set(statuses)).toEqual(new Set([200]));
-
-    const { rows } = await db.query<{ count: bigint }>(
-      "SELECT count(*) FROM sessions WHERE address = $1",
-      [Buffer.from(wallet.address.slice(2), "hex")],
-    );
-    // Before the cap this was 40, and at C's measured 90/s it was 7.8 M rows a
-    // day from one free keypair.
-    expect(rows[0]?.count).toBe(32n);
-  }, 30_000);
 });

@@ -27,7 +27,7 @@ The index is a projection of the chain, except for the open orders: an order nob
 BEGIN;
 DELETE FROM jobs WHERE order_sig IS NULL;
 DROP TABLE IF EXISTS cursor, providers, models, allowlist, asks_chain,
-  sessions, nonces, provider_presence, job_leases, schema_migrations CASCADE;
+  provider_presence, job_leases, schema_migrations CASCADE;
 COMMIT;
 ```
 
@@ -39,6 +39,5 @@ It re-applies the migrations and replays every event from the address book's `de
 
 ## What users notice
 
-- Sessions and nonces are gone: every client and provider runs the [session handshake](./authenticate-with-a-wallet.md) again.
 - Provider presence and job leases are gone until providers poll again, so quotes name no candidates for a few seconds. Open orders stay in the book.
 - During the replay, index-backed routes answer `503 not_ready`. Clients retry on the `x-vorq-retryable` header.

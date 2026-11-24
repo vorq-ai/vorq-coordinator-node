@@ -163,6 +163,8 @@ describe("every request-path chain read is classified (R77)", () => {
       // `balanceOf` — the owner's prepaid balance, read by `POST /v1/jobs`, the
       // balance doors and the batch worker.
       "api/funding.ts",
+      // `exitAt` — whether the owner's withdrawal is pending, read by the same three.
+      "api/funding.ts",
       // `authorizationState` — whether a deposit authorization is spent, read
       // by `POST /v1/deposits` before and after it relays.
       "api/routes/balance.ts",

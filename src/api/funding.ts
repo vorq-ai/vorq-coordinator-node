@@ -5,6 +5,7 @@ import type { Queryable } from "../db/db.js";
 import { HELD } from "../match/held.js";
 import { lockOf } from "../orders.js";
 import { viewRead } from "./chain-failure.js";
+import { ApiError } from "./errors.js";
 import { subjectQueue } from "./queue.js";
 
 /**
@@ -15,19 +16,18 @@ import { subjectQueue } from "./queue.js";
  * it. Between the two the order rests in this node's database, so the chain's
  * balance does not yet show what it owes. These reads put the two together: the
  * submission door refuses an order the balance cannot cover once the owner's
- * other open orders are counted, and the withdrawal door refuses to release what
- * those orders will lock.
+ * other open orders are counted.
  */
 
 /**
  * One queue per owner for every funds decision and the write it justifies —
- * a post's hold, a batch line's hold, a withdrawal's relay, a deposit's relay.
+ * a post's hold, a batch line's hold, a deposit's relay.
  *
  * Each of those reads `available` and then writes against it. Two of them on
  * one owner, interleaved, both read the same `available` and both write, which
  * leaves `reserved` above `balance`: held orders no claim can fund. Run under
  * this, the second reads what the first wrote. One instance for the process,
- * because the three callers — the submission door, the balance doors and the
+ * because the three callers — the submission door, the deposit door and the
  * batch worker — must queue behind each other, not each behind its own kind.
  */
 const fundsQueue = subjectQueue("funds operations");
@@ -55,6 +55,42 @@ export function balanceOf(chain: Chain, jobRegistry: Address, owner: Address): P
       }),
     ),
   );
+}
+
+/**
+ * `JobRegistry.exitAt(owner)` at the node's floor: 0, or the unix second from
+ * which `withdraw(owner)` pays the owner's whole balance out. While it is set
+ * `claim` refuses the owner (`OwnerExiting`), so nothing new may lock its funds.
+ */
+export function exitAtOf(chain: Chain, jobRegistry: Address, owner: Address): Promise<bigint> {
+  return viewRead("exit_read", () =>
+    atFloor(chain, (pin) =>
+      chain.publicClient.readContract({
+        address: jobRegistry,
+        abi: jobRegistryAbi,
+        functionName: "exitAt",
+        args: [owner],
+        ...pin,
+      }),
+    ),
+  );
+}
+
+/** `409 owner_exiting`: the owner requested its withdrawal, so no claim can lock its funds. */
+export const ownerExiting = (owner: Address, exitAt: bigint): ApiError =>
+  new ApiError(
+    409,
+    "invalid_request",
+    `${owner} requested its withdrawal (paid out at ${new Date(Number(exitAt) * 1000).toISOString()}): ` +
+      "no new order can lock its balance. Deposit again after the withdrawal to place orders.",
+    "owner",
+    "owner_exiting",
+  );
+
+/** Refuses an owner whose exit is pending; see {@link exitAtOf}. */
+export async function refuseExiting(chain: Chain, jobRegistry: Address, owner: Address): Promise<void> {
+  const exitAt = await exitAtOf(chain, jobRegistry, owner);
+  if (exitAt !== 0n) throw ownerExiting(owner, exitAt);
 }
 
 /**

@@ -6,8 +6,9 @@ import type { Db } from "../db/db.js";
 import { EXIT_TERMS_COLUMNS, exitTermsOf, type ExitTerms, type ExitTermsRow } from "../orders.js";
 
 /**
- * The `reclaim` keeper: one of the two automatic on-chain writes this node
- * performs; the other is the payout keeper (`keepers/payouts.ts`).
+ * The `reclaim` keeper: one of the automatic on-chain writes this node
+ * performs, beside the payout and withdraw keepers (`keepers/payouts.ts`,
+ * `keepers/withdrawals.ts`).
  *
  * ## What it is for
  *

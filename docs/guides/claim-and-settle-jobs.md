@@ -11,7 +11,7 @@ Every write goes through [`POST /evm/ops`](../reference/provider-api.md#post-evm
 
 - Your wallet is registered and listed in the `ProviderRegistry`, and allowed the model you serve.
 - Your identity is set: a `set_identity` op has published your X25519 `box_key`, which designated clients seal to.
-- You hold a [provider session](./authenticate-with-a-wallet.md) (`"role": "provider"`).
+- You hold a [sign-in](./authenticate-with-a-wallet.md) by the provider's operator key.
 - You have [published asks](./publish-asks.md) for the model, so quotes can name you as a candidate.
 
 Every op is an EIP-712 message signed by your provider wallet. Types and domains are in [Signed messages](../reference/signed-messages.md).
@@ -21,7 +21,7 @@ Every op is an EIP-712 message signed by your provider wallet. Types and domains
 Ask for as many jobs as you have free slots for one model:
 
 ```sh
-curl -s "$VORQ/evm/jobs?state=Open&model=$MODEL_ID&free=4" -H "authorization: Bearer $TOKEN"
+curl -s "$VORQ/evm/jobs?state=Open&model=$MODEL_ID&free=4" -H "sign-in-with-x: $SIWX"
 ```
 
 The coordinator leases you up to `free` of the oldest matching open orders (open bids, or orders designated to you) for 20 seconds by default, and returns only the ones you hold. An open order is held by the coordinator and is not on chain yet: your claim puts it there. Other pollers do not see them while the lease lasts. The poll also marks you as live with those free slots, which is what lets a `402` quote name you as a candidate. Poll at least every 15 seconds to stay live.
@@ -35,7 +35,7 @@ curl -s -X POST "$VORQ/evm/simulate/claim" -H 'content-type: application/json' \
   -d "{\"job_id\": \"$JOB_ID\", \"address\": \"$PROVIDER_ADDR\"}"
 ```
 
-`{"ok": true}` means the claim would pass the contract's checks right now. Otherwise `reason` names the first check that fails: `NotOpen` (no open order under this id), `SlaNotAllowed`, `AlreadyExpired`, `UnknownModel`, `ModelDisabled`, `UnknownProvider`, `NotListed`, `ModelNotAllowed`, `NotDesignated`, `AtCapacity`, `GasFeeChanged` (the order was quoted at another gas fee) or `InsufficientDeposit` (the owner's balance does not cover the lock).
+`{"ok": true}` means the claim would pass the contract's checks right now. Otherwise `reason` names the first check that fails: `NotOpen` (no open order under this id), `SlaNotAllowed`, `AlreadyExpired`, `UnknownModel`, `ModelDisabled`, `UnknownProvider`, `NotListed`, `ModelNotAllowed`, `NotDesignated`, `AtCapacity`, `OwnerExiting` (the owner has requested its withdrawal), `GasFeeChanged` (the order was quoted at another gas fee) or `InsufficientDeposit` (the owner's balance does not cover the lock).
 
 Fetch the job's container by its `task_cid` from an IPFS gateway and check that it reproduces the order's `c` before claiming. See [Payloads and file retention](../concepts/payloads-and-file-retention.md).
 
@@ -45,7 +45,7 @@ Sign `Claim(bytes32 jobId,uint64 issuedAt)` with `issuedAt` = now, and relay it:
 
 ```sh
 curl -s -X POST "$VORQ/evm/ops" \
-  -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -H "sign-in-with-x: $SIWX" -H 'content-type: application/json' \
   -d "{\"op\": \"claim\", \"job_id\": \"$JOB_ID\", \"issued_at\": $ISSUED_AT, \"signature\": \"$CLAIM_SIG\"}"
 ```
 
@@ -75,7 +75,7 @@ Send the sealed result inline as base64:
 
 ```sh
 curl -s -X POST "$VORQ/evm/ops" \
-  -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -H "sign-in-with-x: $SIWX" -H 'content-type: application/json' \
   -d @settle.json
 ```
 
@@ -85,7 +85,7 @@ curl -s -X POST "$VORQ/evm/ops" \
 
 `rate_in_cached` is a USD string per 1M tokens, like `rate_in`; the signature covers it as `rate × 10^decimals`.
 
-For a result larger than the 20 MiB request body allows, upload it first with `POST /v1/files` and `purpose=result` under the same session, and send `result_cid` instead of `result`.
+For a result larger than the 20 MiB request body allows, upload it first with `POST /v1/files` and `purpose=result` under the same sign-in, and send `result_cid` instead of `result`.
 
 ```json
 { "tx_hash": "0x…", "status": "success", "block_number": 12345690, "result_cid": "bafy…" }

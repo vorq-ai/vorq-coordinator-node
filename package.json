@@ -12,6 +12,7 @@
     "test:devnet": "vitest run --project devnet",
     "gen:abi": "./scripts/gen-abi.sh",
     "gen:vectors": "tsx scripts/gen-vectors.mjs",
+    "gen:siwx": "tsx scripts/gen-siwx-vectors.mjs",
     "bench:pin": "tsx scripts/pin-bench.mts"
   },
   "engines": {

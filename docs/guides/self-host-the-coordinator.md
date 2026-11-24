@@ -28,6 +28,7 @@ ADDRESSES_FILE=./addresses.json \
 DATABASE_URL=postgres://vorq:vorq@localhost:5433/vorq \
 RPC_URL=https://rpc.example.com \
 RELAYER_KEY=0x… \
+SIWX_DOMAINS=api.example.com \
 PIN_S3_ENDPOINT=https://s3.example.com PIN_S3_KEY=… PIN_S3_SECRET=… PIN_S3_BUCKET=vorq \
 npm start
 ```
@@ -40,7 +41,7 @@ The server listens on port `8402`. Every variable is listed in [Configuration](.
 docker build -t vorq-coordinator .
 docker run -p 8402:8402 \
   -e ADDRESSES_JSON="$(cat addresses.json)" \
-  -e DATABASE_URL=… -e RPC_URL=… -e RELAYER_KEY=… \
+  -e DATABASE_URL=… -e RPC_URL=… -e RELAYER_KEY=… -e SIWX_DOMAINS=… \
   -e PIN_S3_ENDPOINT=… -e PIN_S3_KEY=… -e PIN_S3_SECRET=… -e PIN_S3_BUCKET=… \
   vorq-coordinator
 ```

@@ -52,9 +52,10 @@ amount = cap + fee + gas_fee,   fee = cap × fee_bps / 10000, rounded down to th
 
 ## When funds move
 
-- **Deposit.** The client's wallet pays into its prepaid balance in the `JobRegistry` through [`POST /v1/deposits`](../reference/client-api.md#post-v1deposits). The registry credits the value less a flat `deposit_fee`, which goes to the relayer that landed the deposit. The client can [withdraw](../reference/client-api.md#post-v1withdrawals) what its open orders do not reserve at any time.
+- **Deposit.** The client's wallet pays into its prepaid balance in the `JobRegistry` through [`POST /v1/deposits`](../reference/client-api.md#post-v1deposits). The registry credits the value less a flat `deposit_fee`, which goes to the relayer that landed the deposit.
+- **Withdraw.** The whole balance leaves in one exit. The client's wallet sends `JobRegistry.requestWithdraw()`, which sets [`exit_at`](../reference/client-api.md#balance) 24 hours out. Until the payout, `claim` refuses the owner (`OwnerExiting`): the coordinator refuses its new orders and batch lines `owner_exiting` and cancels its open orders, while claimed jobs run to completion and their refunds join the balance. Once `exit_at` has passed, the coordinator relays `withdraw(owner)` within a minute, paying the owner its whole balance; anyone may send it.
 - **Submit, cancel, expiry.** Nothing moves. An open order reserves `amount` from the available balance the coordinator reports, but nothing is locked on chain.
-- **Claim.** The contract locks `amount` from the owner's balance. It is refused `InsufficientDeposit` when the balance is short.
+- **Claim.** The contract locks `amount` from the owner's balance. It is refused `InsufficientDeposit` when the balance is short, and `OwnerExiting` while a withdrawal is pending.
 - **Settle.** The provider is paid
 
   ```

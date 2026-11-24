@@ -3,6 +3,8 @@ import type { Hex } from "viem";
 import { ApiError } from "../api/errors.js";
 import { bodyAjv, validationFailure } from "../api/schemas/ajv.js";
 import { Usd } from "../api/schemas/common.js";
+import type { Chain } from "../chain/client.js";
+import { verifyOwnerSig } from "../chain/owner-sig.js";
 import type { Address, Addresses } from "../config.js";
 import { assertCommitment, assertSameCommitment, ContainerError } from "../container.js";
 import {
@@ -20,7 +22,6 @@ import {
   parseAmount,
   parseContent,
   parseOrder,
-  recovers,
   Submission,
   type Content,
 } from "../submission.js";
@@ -67,10 +68,12 @@ const validLine = bodyAjv.compile<Static<typeof Line>>(Line);
  *
  * ## Almost everything here is free
  *
- * No store and no chain: admission is the set of checks that cost no round trip,
- * which is what lets 50 000 of them run before a single object is filed. The one
- * exception is a line that references its container by cid: one indexed `files`
- * read, and there is no way to check such a line without it. The checks that are
+ * No store: admission is the set of checks that cost no store round trip,
+ * which is what lets 50 000 of them run before a single object is filed. Two
+ * exceptions: a line that references its container by cid costs one indexed
+ * `files` read, and the order signature costs the owner's code read — one per
+ * owner per block — plus, for a contract wallet, its `isValidSignature` call,
+ * exactly as `claim` will check it. The checks that are
  * not a line's own — is this model in the catalog, does this `job_id` repeat, can
  * the owner's balance cover it — are the worker's, and it makes them in bulk.
  *
@@ -101,6 +104,8 @@ export interface LineContext {
   owner: Buffer;
   /** The deployment a line's order signature is verified against. */
   addresses: Addresses;
+  /** Where an owner's code and its ERC-1271 answer are read, as `claim` will read them. */
+  chain: Chain;
   /** Unix seconds, taken once for the whole file so lines are judged against one instant. */
   now: bigint;
   /** `JobRegistry.gasFee()`, read once per batch — every line's amount must include it. */
@@ -139,7 +144,7 @@ const skip = (code: string, message: string): LineVerdict => ({ ok: false, skip:
  * Parse and check one line.
  *
  * The order of the checks is the order of their cost: the JSON parse, then the
- * widths, then the commitment, then the clock, then the ECDSA recovery. A line
+ * widths, then the commitment, then the clock, then the owner signature. A line
  * that fails cheaply never pays for the rest. The commitment sits where it
  * does because inline it is two keccaks — cheaper than a recovery — and a line
  * that references an upload has to be read before anything about it is known.
@@ -254,17 +259,9 @@ export async function admitLine(raw: string, ctx: LineContext): Promise<LineVerd
       );
     }
 
-    if (
-      !(await recovers(
-        orderTypedData(ctx.addresses.chainId, ctx.addresses.jobRegistry, terms),
-        owner,
-        signature,
-      ))
-    ) {
-      return skip(
-        "invalid_order_signature",
-        "signature does not recover to owner over this order",
-      );
+    const typed = orderTypedData(ctx.addresses.chainId, ctx.addresses.jobRegistry, owner, terms);
+    if (!(await verifyOwnerSig(ctx.chain, owner, typed, signature))) {
+      return skip("invalid_order_signature", "signature is not owner's over this order");
     }
 
     return { ok: true, line: { terms, owner, jobId, signature, amount, content } };
@@ -274,7 +271,9 @@ export async function admitLine(raw: string, ctx: LineContext): Promise<LineVerd
     // They are written for an HTTP door and answer with an `ApiError`; here that
     // is one skipped line, and the door's own message is the best description of
     // the fault there is.
-    if (error instanceof ApiError) return skip(error.code ?? "invalid_line", error.message);
+    // A 5xx is this node failing to read the chain, not the line's fault: it
+    // propagates, and the batch stays `validating` for the next pass.
+    if (error instanceof ApiError && error.status < 500) return skip(error.code ?? "invalid_line", error.message);
     throw error;
   }
 }

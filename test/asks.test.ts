@@ -25,6 +25,7 @@ import {
   unreachableEndpoint,
   type StubChain,
 } from "./support/stub-chain.js";
+import { signIn } from "./support/siwx.js";
 
 /**
  * `PUT /evm/asks`, `GET /evm/asks`, the publisher, and the relay queue's bound.
@@ -46,7 +47,8 @@ const operator = privateKeyToAccount(`0x${"aa".repeat(32)}`);
 const stranger = privateKeyToAccount(`0x${"bb".repeat(32)}`);
 
 const PROVIDER_ID = 7n;
-const TOKEN = "vorq_sess_0123456789abcdef0123456789abcdef";
+/** The operator's own sign-in. The door never compares it with the snapshot's signer. */
+const TOKEN = await signIn(operator, { chainId: testConfig().addresses.chainId });
 
 // ---------------------------------------------------------------------------
 // Signing, to the contract's own typehash strings
@@ -257,8 +259,6 @@ interface StoreOptions {
   operators?: Map<string, bigint>;
   quotes?: Map<bigint, QuoteRow>;
   asks?: AskRow[];
-  /** No session row, so `requireSession` refuses. */
-  noSession?: boolean;
 }
 
 interface Store {
@@ -277,21 +277,6 @@ function stubDb(options: StoreOptions = {}): Store {
 
   const query = (async (text: string, params: readonly unknown[] = []) => {
     statements.push(text);
-
-    if (text.includes("FROM sessions")) {
-      if (options.noSession === true || params[0] !== TOKEN) return { rows: [] };
-      return {
-        rows: [
-          {
-            token: TOKEN,
-            address: Buffer.from(operator.address.slice(2), "hex"),
-            role: "provider",
-            provider_id: PROVIDER_ID,
-            expires_at: now() + 3600n,
-          },
-        ],
-      };
-    }
 
     if (text.includes("FROM providers WHERE operator")) {
       const key = `0x${(params[0] as Buffer).toString("hex")}`;
@@ -456,11 +441,15 @@ function harness(store: StoreOptions = {}, chainOptions: ChainOptions = {}): Har
   return { app, stub, store: built };
 }
 
-const push = (app: FastifyInstance, payload: unknown, token: string | null = TOKEN) =>
+const push = (
+  app: FastifyInstance,
+  payload: unknown,
+  token: Record<string, string> | null = TOKEN,
+) =>
   app.inject({
     method: "PUT",
     url: "/evm/asks",
-    headers: token === null ? {} : { authorization: `Bearer ${token}` },
+    headers: token ?? {},
     payload: payload as Record<string, unknown>,
   });
 
@@ -742,7 +731,7 @@ describe("PUT /evm/asks", () => {
     expect(stub.broadcasts).toEqual([]);
   });
 
-  it("401s without a session, before it reads the chain or the store", async () => {
+  it("401s without a sign-in, before it reads the chain or the store", async () => {
     const { app, stub } = harness();
     const res = await push(app, await body(snapshot()), null);
 
@@ -825,7 +814,7 @@ describe("PUT /evm/asks", () => {
     expect(store.quotes.size).toBe(0);
   });
 
-  it("401s a malformed push with no session: the gate answers before the shape", async () => {
+  it("401s a malformed push with no sign-in: the gate answers before the shape", async () => {
     const { app } = harness();
     const res = await app.inject({ method: "PUT", url: "/evm/asks", payload: { snapshot: 1 } });
     expect(res.statusCode).toBe(401);
@@ -1282,7 +1271,9 @@ describe("Chain.relay admission control (R76)", () => {
     const s = snapshot();
     const { app, stub } = harness(
       {},
-      { relayMaxDepth: 1, sendDelayMs: 20, receiptLogs: () => [] },
+      // Long enough to outlast the sign-in check ahead of the door under a
+      // loaded suite: the push must arrive while the slot is still held.
+      { relayMaxDepth: 1, sendDelayMs: 500, receiptLogs: () => [] },
     );
     // Fill the one slot with a relay that is still in flight.
     const held = stub.chain.relay({ to: target, data: "0xfeed" });

@@ -52,11 +52,11 @@ When `deposit` is above zero, sign an EIP-3009 [`ReceiveWithAuthorization`](../r
 | `validBefore` | a deadline, for example now + 3600 |
 | `nonce` | 32 random bytes |
 
-Send it with a [session](./authenticate-with-a-wallet.md) for the owner:
+Send it with a [sign-in](./authenticate-with-a-wallet.md) by the owner:
 
 ```sh
 curl -s -X POST "$VORQ/v1/deposits" \
-  -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -H "sign-in-with-x: $SIWX" -H 'content-type: application/json' \
   -d "{\"owner\": \"$ADDR\", \"value\": \"0.004007\", \"valid_before\": $VALID_BEFORE, \"nonce\": \"$NONCE\", \"auth_sig\": \"$AUTH_SIG\"}"
 ```
 
@@ -64,7 +64,7 @@ curl -s -X POST "$VORQ/v1/deposits" \
 { "owner": "0x…", "balance": "0.002007", "reserved": "0", "available": "0.002007", "deposit_fee": "0.002" }
 ```
 
-The coordinator relays the deposit and pays its gas; the registry credits `value − deposit_fee`. The owner must be an account with no contract code: a smart account or an EIP-7702-delegated account is refused with `400 payer_has_code`. Read the balance at any time with [`GET /v1/balance`](../reference/client-api.md#get-v1balance), and withdraw what is available with [`POST /v1/withdrawals`](../reference/client-api.md#post-v1withdrawals).
+The coordinator relays the deposit and pays its gas; the registry credits `value − deposit_fee`. The owner may be a key or a deployed contract wallet; an undeployed wallet's signature is refused with `409 wallet_not_deployed`. Read the balance at any time with [`GET /v1/balance`](../reference/client-api.md#get-v1balance). To withdraw, send `JobRegistry.requestWithdraw()` from the owner's wallet: 24 hours later the coordinator pays the whole balance out (see [Balance](../reference/client-api.md#balance)).
 
 ## 5. Submit
 
@@ -86,11 +86,11 @@ curl -s -X POST "$VORQ/v1/jobs" -H 'content-type: application/json' -d @submit.j
 }
 ```
 
-**By upload**, for larger containers. Upload the container under the owner's [session](./authenticate-with-a-wallet.md), then post its cid as `container_cid` instead of `container`:
+**By upload**, for larger containers. Upload the container under the owner's [sign-in](./authenticate-with-a-wallet.md), then post its cid as `container_cid` instead of `container`:
 
 ```sh
 curl -s -X POST "$VORQ/v1/files" \
-  -H "authorization: Bearer $TOKEN" \
+  -H "sign-in-with-x: $SIWX" \
   -F purpose=input \
   -F file=@container.bin | jq -r .vorq.cid
 ```

@@ -3,7 +3,7 @@ import type { Db } from "../../db/db.js";
 import type { App } from "../deps.js";
 import { ApiError } from "../errors.js";
 import { budgeted, pageOf, Paging } from "../paging.js";
-import { AsOfBlock, errors, HexOut, Int, Nullable, Uint32 } from "../schemas/common.js";
+import { Address, AsOfBlock, errors, HexOut, Int, Nullable, Uint32 } from "../schemas/common.js";
 import { jsonb } from "../wire.js";
 
 /**
@@ -79,7 +79,11 @@ export function providerRoutes(
       schema: {
         tags: ["providers"],
         summary: "List providers",
-        querystring: Type.Object(Paging),
+        description: "With `operator`, the provider that operator address signs for, if any.",
+        querystring: Type.Object({
+          operator: Type.Optional(Address({ description: "An operator address." })),
+          ...Paging,
+        }),
         response: {
           200: Type.Object({ providers: Type.Array(EvmProvider), as_of_block: AsOfBlock }),
           ...errors(400, 503),
@@ -89,9 +93,11 @@ export function providerRoutes(
     async (request, reply) => {
     const page = pageOf(request.query);
     const asOf = await asOfBlock();
+    const { operator } = request.query;
     const { rows } = await db.query<ProviderRow>(
-      `${PROVIDER_QUERY} ORDER BY p.provider_id LIMIT $1 OFFSET $2`,
-      [page.limit, page.offset],
+      `${PROVIDER_QUERY} WHERE ($3::bytea IS NULL OR p.operator = $3)
+       ORDER BY p.provider_id LIMIT $1 OFFSET $2`,
+      [page.limit, page.offset, operator === undefined ? null : Buffer.from(operator.slice(2), "hex")],
     );
     return { providers: budgeted(rows, page, reply, evmProvider), as_of_block: asOf };
     },

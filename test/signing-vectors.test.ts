@@ -38,7 +38,6 @@ import { OP_REGISTRY, OP_TYPES } from "../src/api/routes/ops.js";
 import { ASK_SNAPSHOT_TYPES, askDomain, askSnapshotTypedData } from "../src/asks/push.js";
 import { RELEASE_TYPES, releaseDomain } from "../src/escrow/release.js";
 import { HANDOVER_AUTH_TYPES } from "../src/escrow/handover.js";
-import { sessionDomain, SESSION_TYPES } from "../src/api/routes/auth.js";
 
 interface Member {
   name: string;
@@ -151,12 +150,10 @@ describe("the vectors belong to this deployment", () => {
     for (const key of ["job_registry", "provider_registry", "ask_registry", "payment_token"]) {
       expect(VECTORS.domains[key].separator).toMatch(/^0x[0-9a-f]{64}$/);
     }
-    // Release and VorqSession have no contract to answer one; a null says so
-    // rather than a zero word a consumer might compare against.
-    for (const key of ["escrow", "session"]) {
-      expect(VECTORS.domains[key].separator).toBeNull();
-      expect(VECTORS.domains[key].domain).not.toHaveProperty("verifyingContract");
-    }
+    // Release has no contract to answer one; a null says so rather than a zero
+    // word a consumer might compare against.
+    expect(VECTORS.domains.escrow.separator).toBeNull();
+    expect(VECTORS.domains.escrow.domain).not.toHaveProperty("verifyingContract");
   });
 
   it("is self-consistent: every case's payload hashes to its recorded digest", () => {
@@ -193,11 +190,13 @@ describe("orders.ts", () => {
   };
 
   it.each(["order-designated", "order-open"])("%s matches the vector", async (name) => {
-    await expectMatchesVector(name, orderTypedData(VECTORS.chain_id, A.job_registry, termsOf(name) as any));
+    const owner = vector(name).typed_data.message.owner as Address;
+    await expectMatchesVector(name, orderTypedData(VECTORS.chain_id, A.job_registry, owner, termsOf(name) as any));
   });
 
   it("does not sign taskCid, which is why the vector carries one beside the message", () => {
-    const built = orderTypedData(VECTORS.chain_id, A.job_registry, termsOf("order-designated") as any);
+    const owner = vector("order-designated").typed_data.message.owner as Address;
+    const built = orderTypedData(VECTORS.chain_id, A.job_registry, owner, termsOf("order-designated") as any);
     expect(vector("order-designated").extra!.task_cid).toBeTruthy();
     expect(built.types.Order.map((m) => m.name)).not.toContain("taskCid");
     expect(Object.keys(built.message)).not.toContain("taskCid");
@@ -380,27 +379,5 @@ describe("the off-chain artifacts", () => {
   it("does not collide with Release despite sharing the escrow domain", () => {
     expect(vector("handover-auth").digest).not.toBe(vector("release").digest);
     expect(vector("handover-auth").domain).toBe(vector("release").domain);
-  });
-
-  it("VorqSession matches the vector", async () => {
-    await expectMatchesVector("session", {
-      domain: sessionDomain(VECTORS.chain_id),
-      types: SESSION_TYPES,
-      primaryType: "VorqSession",
-      message: messageOf("session"),
-    });
-  });
-
-  it("binds the session domain to the deployment's chain, as a browser wallet demands", () => {
-    expect(sessionDomain(VECTORS.chain_id).chainId).toBe(VECTORS.chain_id);
-    expect(vector("session").typed_data.domain.chainId).toBe(VECTORS.chain_id);
-  });
-
-  it("keeps the session in a namespace the chain will never accept", () => {
-    expect(sessionDomain(VECTORS.chain_id).version).toBe("1");
-    expect(sessionDomain(VECTORS.chain_id)).not.toHaveProperty("verifyingContract");
-    // version 2 is every on-chain artifact's, so a captured login cannot be
-    // replayed as an op
-    expect(vector("claim").typed_data.domain.version).toBe("2");
   });
 });

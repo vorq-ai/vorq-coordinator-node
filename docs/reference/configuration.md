@@ -44,6 +44,7 @@ Every key is required:
 | --- | --- | --- | --- |
 | `DATABASE_URL` | required | | PostgreSQL 16+ connection string. |
 | `RELAYER_KEY` | required | | Private key of the account that signs and pays for relayed transactions. |
+| `SIWX_DOMAINS` | required | | Comma-separated `host[:port]` authorities a `sign-in-with-x` header may name: the public API host, any private host providers call, and the web app's host, such as `api.example.com,coordinator.internal:8402,example.com`. Lower case, with a dotted name, an IPv4 address or `localhost`; anything else is refused at boot. See [Auth API](./auth-api.md). |
 | `RPC_URL` | `http://localhost:8545` | | JSON-RPC endpoint. |
 | `PORT` | `8402` | `1`–`65535` | HTTP port. The server binds `0.0.0.0`. |
 | `CORS_ORIGINS` | unset | | Comma-separated exact browser origins, such as `https://app.example.com,http://localhost:3000`. Unset sends no CORS headers. `*`, wildcard hosts, paths and trailing slashes are refused at boot. |
@@ -64,7 +65,7 @@ Every key is required:
 | `RELAY_QUEUE_TIMEOUT_MS` | `10000` | `1`–`600000` | Longest a relay waits in that queue. Beyond it: `503 relay_unavailable`, `relay_queue_timeout`. |
 | `RELAYER_LOW_BALANCE_GWEI` | `50000000` | `1`–`1000000000000` | Relayer balance, in gwei, under which the daily balance check logs an error. The default is 0.05 ETH. |
 | `JOB_RATE_LIMIT` | `0` (no limit) | `0`–`1000000` | Jobs one wallet may submit for one model through `POST /v1/jobs` in 24 hours. Beyond it: `429 rate_limit_exceeded`. Counted in memory, so a restart resets it and each instance counts its own. |
-| `MONEY_RATE_LIMIT` | `24` | `1`–`1440` | Deposits plus withdrawals one wallet may have relayed through `POST /v1/deposits` and `POST /v1/withdrawals` in 24 hours, counted together. Beyond it: `429 rate_limit_exceeded`. Counted in memory, so a restart resets it and each instance counts its own. |
+| `MONEY_RATE_LIMIT` | `24` | `1`–`1440` | Deposits one wallet may have relayed through `POST /v1/deposits` in 24 hours. Beyond it: `429 rate_limit_exceeded`. Counted in memory, so a restart resets it and each instance counts its own. |
 | `PAYOUT_INTERVAL_MS` | `86400000` (24 hours) | `60000`–`604800000` | How often the payout keeper relays `payProvider` for every provider with earnings, then `payRelayer` for the node's relayer, then `payTreasury`. The first pass runs at boot. |
 
 ## Object storage and files

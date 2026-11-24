@@ -94,7 +94,7 @@ Quote or submit an order. The same body, sent without and then with `amount`, fi
 | --- | --- | --- |
 | `400` | `null` | A malformed field (`param` names it as a path); `job_id` mismatch; `expires_at` out of range; `sla_secs` over 86400 or not allowed; model not enabled. |
 | `400` | `cap_overflow` | `cap` exceeds 2^53 − 1, the largest amount the API carries. |
-| `400` | `invalid_order_signature` | `signature` does not recover to `owner`. |
+| `400` | `invalid_order_signature` | `signature` is not `owner`'s over this order (see [Owner signatures](./signed-messages.md#owner-signatures)). |
 | `400` | `container_without_payment` | A container was sent without `amount`. |
 | `400` | `container_required` | `amount` was sent without a container. |
 | `400` | `container_ambiguous` | Both `container` and `container_cid`. |
@@ -102,6 +102,8 @@ Quote or submit an order. The same body, sent without and then with `amount`, fi
 | `400` | `too_short`, `bad_version`, `commitment_mismatch` | The container is malformed or does not reproduce `c`. |
 | `409` | *(quote body)* | `amount` is not the current `cap + fee + gas_fee` (`gas_fee` or `fee_bps` changed), or the available balance no longer covers it. The body is a fresh `{quote, candidates, accepts}`. Make its `deposit` and resubmit with its `amount`. |
 | `409` | `DuplicateJob` | This `job_id` is already taken, here or on chain. Use a fresh `c`. |
+| `409` | `wallet_not_deployed` | `owner` has no code and `signature` is not 65 bytes. Deploy the wallet first. |
+| `409` | `owner_exiting` | `owner` has requested its withdrawal (`param: "owner"`), so no claim can lock its balance until it is paid out. Answered before the quote. |
 | `429`, `503` | | See [Errors](./errors.md). |
 
 The quote is answered after the order signature is checked and before the model, SLA-allowlist and duplicate checks, so a `402` does not guarantee the submission will pass them.
@@ -136,37 +138,47 @@ An open job is an order the coordinator holds, not yet on chain, so the cancel e
 | --- | --- | --- |
 | `404` | `null` | No job under this id. |
 | `409` | `StaleOp` | `issued_at` outside ±600 seconds. |
-| `409` | `NotTheOwner` | The signature does not recover to the job's owner. |
+| `409` | `NotTheOwner` | The signature is not the job's owner's. |
+| `409` | `wallet_not_deployed` | The owner has no code and `signature` is not 65 bytes. |
 | `409` | `NotOpen` | The job was claimed, settled or already cancelled. |
 | `409` | `order_leased` | A provider holds the order and may be claiming it. Cancel again once its lease lapses unclaimed. |
 | `503` | | See [Errors](./errors.md). |
 
 ## Balance
 
-A client pays for jobs from a prepaid balance the `JobRegistry` holds for it. Every route here needs a [session](../guides/authenticate-with-a-wallet.md); the two writes are authorised by the owner's signature in the body, relayed and paid for by the coordinator, and simulated before anything is sent. All three answer the same **balance body**:
+A client pays for jobs from a prepaid balance the `JobRegistry` holds for it. Every route here needs a [sign-in](../guides/authenticate-with-a-wallet.md); a deposit is authorised by the owner's signature in the body, relayed and paid for by the coordinator, and simulated before anything is sent. Both answer the same **balance body**:
 
 ```json
-{ "owner": "0x…", "balance": "0.05", "reserved": "0.01606", "available": "0.03394", "deposit_fee": "0.002" }
+{ "owner": "0x…", "balance": "0.05", "reserved": "0.01606", "available": "0.03394", "deposit_fee": "0.002", "exit_at": null }
 ```
 
 - `balance` is `JobRegistry.balanceOf(owner)`, already net of every claimed job's lock.
 - `reserved` is what the owner's open orders will lock when they are claimed.
-- `available` is `balance − reserved`, never below `0`: what a new order or a withdrawal can draw on.
+- `available` is `balance − reserved`, never below `0`: what a new order can draw on.
 - `deposit_fee` is the flat fee the registry takes from each deposit.
+- `exit_at` is `JobRegistry.exitAt(owner)` in unix seconds: when a requested withdrawal pays the balance out. `null` when none is pending.
 
-Deposits, withdrawals and submissions of one owner decide against its balance one at a time, and deposits plus withdrawals count against `MONEY_RATE_LIMIT` (default 24) per wallet per 24 hours.
+Deposits and submissions of one owner decide against its balance one at a time, and deposits count against `MONEY_RATE_LIMIT` (default 24) per wallet per 24 hours.
+
+A withdrawal takes the whole balance and has no door here:
+
+1. The owner sends `JobRegistry.requestWithdraw()` from its own wallet and pays that transaction's gas. The registry sets `exit_at` 24 hours out.
+2. From then on new orders and batch lines of the owner are refused `owner_exiting`, its open orders are cancelled, and claims of them revert `OwnerExiting`. Claimed jobs run to completion, and their refunds and any deposit join the balance.
+3. Once `exit_at` has passed, the coordinator relays `JobRegistry.withdraw(owner)`, which pays the owner its whole balance and clears `exit_at`. Anyone may send it.
+
+After the payout the owner can deposit and order again. A lock released after the payout — a job claimed before the request whose refund lands after `exit_at` — stays in the balance and needs a new exit.
 
 ### GET /v1/balance
 
-The balance body for `?owner=0x…`.
+The balance body for the signed-in address.
 
-**Auth:** session · **Index-backed:** no
+**Auth:** sign-in · **Index-backed:** no
 
 ### POST /v1/deposits
 
 Relay a deposit into the prepaid balance.
 
-**Auth:** session (the authorization signature is the authority) · **Index-backed:** no
+**Auth:** sign-in (the authorization signature is the authority) · **Index-backed:** no
 
 **Request**
 
@@ -183,36 +195,9 @@ Relay a deposit into the prepaid balance.
 | Status | `code` | Cause |
 | --- | --- | --- |
 | `400` | `null` | A malformed field; `value` with more fraction digits than the token has. |
-| `400` | `payer_has_code` | `owner` has contract code (a smart account or an EIP-7702 delegation). Deposit from an account with no code. |
-| `401` | `invalid_session` | No valid session. |
+| `401` | `invalid_sign_in` | No valid sign-in. |
+| `409` | `wallet_not_deployed` | `owner` has no code and `auth_sig` is not 65 bytes. Deploy the wallet first. |
 | `409` | contract error name | The chain refuses the deposit, for example `BadDepositValue` (`value` at or under `deposit_fee`), or `unknown` for a refusal by the payment token. |
-| `429`, `503`, `504` | | See [Errors](./errors.md). |
-
-### POST /v1/withdrawals
-
-Relay a withdrawal from the prepaid balance to the owner's wallet.
-
-**Auth:** session (the owner's signature is the authority) · **Index-backed:** no
-
-**Request**
-
-```json
-{ "owner": "0x…", "amount": "0.01", "issued_at": 1786000000, "signature": "0x…" }
-```
-
-`signature` is the owner's [`Withdraw`](./signed-messages.md#withdraw) signature over `(amount × 10^decimals, issued_at)`. `issued_at` must be within ±600 seconds of the coordinator's clock and greater than the owner's last withdrawal's.
-
-**Response `200`:** the balance body after the withdrawal.
-
-**Errors**
-
-| Status | `code` | Cause |
-| --- | --- | --- |
-| `400` | `null` | A malformed field; `amount` of `0`. |
-| `401` | `invalid_session` | No valid session. |
-| `409` | `insufficient_balance` | `amount` is more than `available`. Open orders keep what they reserve. |
-| `409` | `StaleOp` | `issued_at` outside ±600 seconds, or not after the owner's last withdrawal. |
-| `409` | other contract error name | The chain refuses the withdrawal, for example `InvalidWithdrawSignature`. |
 | `429`, `503`, `504` | | See [Errors](./errors.md). |
 
 ## Files
@@ -221,7 +206,7 @@ Relay a withdrawal from the prepaid balance to the owner's wallet.
 
 Upload a sealed container, a sealed result or a batch input. The file is streamed to the object store.
 
-**Auth:** session · **Index-backed:** no · **Body:** `multipart/form-data`
+**Auth:** sign-in · **Index-backed:** no · **Body:** `multipart/form-data`
 
 The `purpose` part must come **before** the one `file` part. The file may be up to `MAX_BLOB_BYTES` (200 MiB by default).
 
@@ -247,7 +232,7 @@ The `purpose` part must come **before** the one `file` part. The file may be up 
 
 ```sh
 curl -s -X POST https://api.vorq.co/v1/files \
-  -H "authorization: Bearer $TOKEN" \
+  -H "sign-in-with-x: $SIWX" \
   -F purpose=input -F file=@container.bin
 ```
 
@@ -255,7 +240,7 @@ curl -s -X POST https://api.vorq.co/v1/files \
 
 The file object, as returned by [`POST /v1/files`](#post-v1files). Batch output files have `purpose: "batch_output"` and `status: "processed"`.
 
-**Auth:** session; only the file's owner · **Index-backed:** no
+**Auth:** sign-in; only the file's owner · **Index-backed:** no
 
 **Errors:** `404` for an unknown file or one owned by another address.
 
@@ -263,7 +248,7 @@ The file object, as returned by [`POST /v1/files`](#post-v1files). Batch output 
 
 The file's bytes.
 
-**Auth:** session; only the file's owner · **Index-backed:** no
+**Auth:** sign-in; only the file's owner · **Index-backed:** no
 
 **Response `200`:** `application/jsonl` for `batch` uploads, `application/octet-stream` for every other file, including batch output files.
 
@@ -273,15 +258,15 @@ The file's bytes.
 
 Batch objects follow the OpenAI batch shape. Every line of the input file is a complete [`POST /v1/jobs`](#post-v1jobs) submission body; see [Run a batch](../guides/run-a-batch.md).
 
-Every batch route needs a session. A missing one answers `401` with `code: "invalid_session"` before the body is validated.
+Every batch route needs a sign-in. A missing one answers `401` with `code: "invalid_sign_in"` before the body is validated.
 
 ### POST /v1/batches
 
 Create a batch from an uploaded `batch` file.
 
-**Auth:** session · **Index-backed:** no
+**Auth:** sign-in · **Index-backed:** no
 
-`input_file_id` must name a `batch` upload by this session's address. A line's `url`, when present, must equal `endpoint`. The batch expires `completion_window` after creation.
+`input_file_id` must name a `batch` upload by the signed-in address. A line's `url`, when present, must equal `endpoint`. The batch expires `completion_window` after creation.
 
 **Response `200`:** a [batch object](#batch-object) with `status: "validating"`.
 
@@ -307,13 +292,13 @@ Each live provider's share is at most its on-chain capacity less what it already
 | `400` | `invalid_completion_window` | Not `1h` or `24h`. |
 | `400` | `invalid_input_file` | No `batch` file with this id for this address. |
 | `400` | `null` | A malformed or missing field (`param` names it as a path). |
-| `401` | `invalid_session` | No valid session. Answered before the body is validated. |
+| `401` | `invalid_sign_in` | No valid sign-in. Answered before the body is validated. |
 
 ### GET /v1/batches
 
 This address's batches, newest first.
 
-**Auth:** session · **Index-backed:** yes
+**Auth:** sign-in · **Index-backed:** yes
 
 Pass `last_id` as `after` to get the next page while `has_more` is `true`.
 
@@ -321,7 +306,7 @@ Pass `last_id` as `after` to get the next page while `has_more` is `true`.
 
 One [batch object](#batch-object) plus `as_of_block`.
 
-**Auth:** session; only the batch's owner · **Index-backed:** yes
+**Auth:** sign-in; only the batch's owner · **Index-backed:** yes
 
 **Errors:** `404` for an unknown batch or one owned by another address.
 
@@ -329,7 +314,7 @@ One [batch object](#batch-object) plus `as_of_block`.
 
 Stop a batch. Lines not yet held are not held. Lines already held are not cancelled: open ones stay open until claimed or expired, and claimed ones run to completion. The owner can [cancel each job](#post-v1jobsidcancel). Repeating the call is a no-op.
 
-**Auth:** session; only the batch's owner · **Index-backed:** yes
+**Auth:** sign-in; only the batch's owner · **Index-backed:** yes
 
 **Response `200`:** the [batch object](#batch-object) plus `as_of_block`, with `cancelling_at` set.
 
@@ -373,10 +358,12 @@ Results are sealed to the owner, so `body` is always `null`: fetch each result b
 | `container_required`, `unknown_container`, `too_short`, `bad_version`, `commitment_mismatch` | Missing, unknown or invalid container. |
 | `order_expired`, `expiry_too_far`, `sla_too_long`, `cap_overflow` | Order terms out of range when the batch was processed. |
 | `insufficient_payment` | `amount` is not exactly `cap + fee + gas_fee`. |
-| `invalid_order_signature` | The order signature does not recover to `owner`. |
+| `invalid_order_signature` | The order signature is not `owner`'s. |
+| `wallet_not_deployed` | `owner` has no code and the order signature is not 65 bytes. |
 | `insufficient_funds` | The owner's available balance, after the lines before it, does not cover the line's `amount`. |
+| `owner_exiting` | The owner has requested its withdrawal. |
 | `duplicate_job_id` | Another line in the file has the same `job_id`. |
 | `DuplicateJob` | An order outside this batch already has the line's `job_id`. |
 | `invalid_model` | The model is not enabled. |
-| `cancelled` | The batch was cancelled before the line was held, or the owner cancelled the job. |
+| `cancelled` | The batch was cancelled before the line was held, the owner cancelled the job, or the owner requested its withdrawal before a claim. |
 | `provider_fail`, `reclaim`, `expired` | Held, but the provider failed it, missed its SLA, or nobody claimed it in time. |

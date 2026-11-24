@@ -3,13 +3,21 @@ import { orphanBookFilter, POSTING_KNOWN } from "../../escrow/orphans.js";
 import type { KeyEpochStart } from "../../escrow/release.js";
 import { chainParams, type Chain, type ChainParams } from "../../chain/client.js";
 import { viewRead } from "../chain-failure.js";
-import { chainGate, requireChain, sessionGate, sessionOf, type App, type RouteDeps } from "../deps.js";
+import {
+  chainGate,
+  requireChain,
+  resolveProviderId,
+  signerOf,
+  signInGate,
+  type App,
+  type RouteDeps,
+} from "../deps.js";
 import { ApiError, badRequest } from "../errors.js";
 import { budgeted, pageOf, Paging } from "../paging.js";
 import {
   Address,
   AsOfBlock,
-  BEARER,
+  SIGN_IN,
   errors,
   Hex32,
   HexOut,
@@ -284,8 +292,8 @@ const JobsQuery = Type.Object({
   free: Type.Optional(
     Uint32({
       description:
-        "The provider poll: lease up to this many open jobs to the caller's provider session. " +
-        "Needs a provider session, `state=Open` and `model`.",
+        "The provider poll: lease up to this many open jobs to the signed-in provider operator. " +
+        "Needs a sign-in by a registered operator, `state=Open` and `model`.",
     }),
   ),
   ...Paging,
@@ -312,9 +320,9 @@ export function jobRoutes(
   const configOf = (chain: Chain): ChainParams =>
     (params ??= chainParams(chain, deps.config.addresses));
 
-  // The poll's session gate: `free` is the only parameter that makes this
+  // The poll's sign-in gate: `free` is the only parameter that makes this
   // listing anybody's in particular, so only a request carrying it is gated.
-  const pollGate = sessionGate(db);
+  const pollGate = signInGate(deps);
 
   gated.get(
     "/evm/jobs",
@@ -329,7 +337,7 @@ export function jobRoutes(
           "Ordered `posted_block, job_id` (or newest first), so filters — not deep paging — are how " +
           "a caller reaches the bids it can act on. With `free`, the provider poll: the same call " +
           "leases matching open jobs to the caller and is its liveness heartbeat.",
-        security: BEARER,
+        security: SIGN_IN,
         querystring: JobsQuery,
         response: {
           200: Type.Object({ jobs: Type.Array(EvmJob), as_of_block: AsOfBlock }),
@@ -457,24 +465,23 @@ export function jobRoutes(
      * and discarded — so a daemon that stops polling stops being named on a
      * challenge one liveness window later.
      *
-     * **The first door to read `session.providerId`.** Every other provider
-     * door takes its identity from an operator signature, and R14 keeps the
-     * session a transport gate. Here there is nothing to sign — a poll
-     * authorises nothing — so the ambient identity the handshake bound to the
-     * token is the only identity there is, which `auth.ts` sanctions for
-     * exactly this case. A client session, or a provider session whose wallet
-     * resolved to no registry id, is refused: nobody leases to an id that does
-     * not exist. Without `free` the book stays session-blind: the same URL is
-     * the public listing for every other reader.
+     * **The one door that reads identity from the sign-in.** Every other
+     * provider door takes its identity from an operator signature, and R14 keeps
+     * the sign-in a transport gate. Here there is nothing to sign — a poll
+     * authorises nothing — so the signed-in address is the only identity there
+     * is, resolved to its registry id on every poll. An address that resolves to
+     * none is refused: nobody leases to an id that does not exist. Without
+     * `free` the book stays sign-in-blind: the same URL is the public listing for
+     * every other reader.
      */
     const freeSlots = request.query.free;
     if (freeSlots !== undefined) {
-      const session = sessionOf(request);
-      if (session.role !== "provider" || session.providerId === null) {
+      const providerId = await resolveProviderId(deps, signerOf(request));
+      if (providerId === 0n) {
         throw new ApiError(
           403,
           "authentication",
-          "a provider session is required: leases are held by registry id",
+          "the signed-in address is not a registered provider operator: leases are held by registry id",
           null,
           "not_registered",
         );
@@ -486,7 +493,6 @@ export function jobRoutes(
       const known = await db.query("SELECT 1 FROM models WHERE model_id = $1", [model.toString()]);
       if (known.rows.length === 0) throw badRequest("model is not in the catalog", "model");
 
-      const providerId = session.providerId;
       await db.tx(async (tx) => {
         await upsertPresence(tx, { providerId, modelId: BigInt(model), freeSlots: BigInt(freeSlots) });
         await leaseOpenJobs(tx, {

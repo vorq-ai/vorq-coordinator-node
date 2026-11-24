@@ -1,9 +1,9 @@
 ---
 title: Quickstart
-description: Read a coordinator's deployment, sign an order, get a price quote and open a session, using curl.
+description: Read a coordinator's deployment, sign an order, get a price quote and sign in, using curl.
 ---
 
-In this tutorial you talk to a coordinator with `curl`. You check that it is ready, read the deployment it serves, pick a model, sign an order and get a price quote for it, then open a session with your wallet. None of it moves funds: the quote is answered before anything is deposited or submitted.
+In this tutorial you talk to a coordinator with `curl`. You check that it is ready, read the deployment it serves, pick a model, sign an order and get a price quote for it, then sign in with your wallet. None of it moves funds: the quote is answered before anything is deposited or submitted.
 
 ## Before you start
 
@@ -174,52 +174,41 @@ EOF
 
 A `400` here names the field that is wrong in `error.param`. See [Errors](./reference/errors.md).
 
-## 6. Open a session
+## 6. Sign in
 
-Some routes (file uploads, batches, provider operations) need a session token. Get a single-use nonce for your address:
+Some routes (file uploads, batches, the balance, provider operations) need a `SIGN-IN-WITH-X` header: an EIP-4361 message signed by your wallet. Build the message for a 5-minute sign-in:
 
 ```sh
-export NONCE=$(curl -s "$VORQ/auth/nonce?address=$ADDR" | jq -r .nonce)
+export DOMAIN=api.vorq.co
+export NONCE=$(openssl rand -hex 8)
+read ISSUED EXPIRES < <(jq -rn '(now|floor) as $t
+  | [($t|todate), ($t+300|todate)] | map(sub("Z$"; ".000Z")) | join(" ")')
+export MSG="$DOMAIN wants you to sign in with your Ethereum account:
+$ADDR
+
+
+URI: https://$DOMAIN
+Version: 1
+Chain ID: $CHAIN_ID
+Nonce: $NONCE
+Issued At: $ISSUED
+Expiration Time: $EXPIRES"
 ```
 
-Sign it as a `VorqSession` message:
+Sign it and pack the fields and the signature into the header:
 
 ```sh
-cat > session.json <<EOF
-{
-  "types": {
-    "EIP712Domain": [
-      { "name": "name", "type": "string" },
-      { "name": "version", "type": "string" },
-      { "name": "chainId", "type": "uint256" }
-    ],
-    "VorqSession": [
-      { "name": "address", "type": "address" },
-      { "name": "nonce", "type": "string" }
-    ]
-  },
-  "primaryType": "VorqSession",
-  "domain": { "name": "VORQ Session", "version": "1", "chainId": $CHAIN_ID },
-  "message": { "address": "$ADDR", "nonce": "$NONCE" }
-}
-EOF
-
-export SESSION_SIG=$(cast wallet sign --data --from-file session.json --private-key "$KEY")
+export SIG=$(cast wallet sign "$MSG" --private-key "$KEY")
+export SIWX=$(jq -cn --arg d "$DOMAIN" --arg a "$ADDR" --arg c "eip155:$CHAIN_ID" \
+  --arg n "$NONCE" --arg i "$ISSUED" --arg e "$EXPIRES" --arg s "$SIG" \
+  '{domain:$d, address:$a, uri:("https://"+$d), version:"1", chainId:$c, type:"eip191",
+    nonce:$n, issuedAt:$i, expirationTime:$e, signature:$s}' | base64 | tr -d '\n')
 ```
 
-Exchange the signature for a token:
+Send it on each request until it expires. Your wallet has no batches yet, so the list is empty:
 
 ```sh
-export TOKEN=$(curl -s -X POST "$VORQ/auth/session" \
-  -H 'content-type: application/json' \
-  -d "{\"address\":\"$ADDR\",\"nonce\":\"$NONCE\",\"signature\":\"$SESSION_SIG\"}" | jq -r .token)
-echo "$TOKEN"
-```
-
-Use it as a bearer token. Your wallet has no batches yet, so the list is empty:
-
-```sh
-curl -s "$VORQ/v1/batches" -H "authorization: Bearer $TOKEN" | jq
+curl -s "$VORQ/v1/batches" -H "sign-in-with-x: $SIWX" | jq
 ```
 
 ```json

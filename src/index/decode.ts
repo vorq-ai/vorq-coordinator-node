@@ -43,8 +43,11 @@ type Named<abi extends Abi, names extends ContractEventName<abi>> = Extract<
  * through Task 2's cached `eth_call` reader, and a second copy in the index
  * could only ever disagree with the chain. What a job paid needs none of them:
  * `Posted` carries its gas fee and `Settled` its protocol fee.
+ *
+ * `WithdrawRequested` and `Withdrawn` bracket an owner's exit: the keeper that
+ * pays it out and the provider poll read the pending ones from the index.
  */
-const JOB_EVENTS = ["Posted", "Claimed", "Settled", "Ended"] as const;
+const JOB_EVENTS = ["Posted", "Claimed", "Settled", "Ended", "WithdrawRequested", "Withdrawn"] as const;
 
 /** Every ProviderRegistry event is projected, `ModelEnabledChanged` included (R5). */
 const REGISTRY_EVENTS = [

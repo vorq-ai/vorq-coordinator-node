@@ -1,7 +1,9 @@
 import {
   custom,
+  decodeAbiParameters,
   decodeFunctionData,
   erc20Abi,
+  erc6492SignatureValidatorByteCode,
   parseTransaction,
   encodeErrorResult,
   encodeFunctionResult,
@@ -17,6 +19,7 @@ import { makeChain, type Chain } from "../../src/chain/client.js";
 import type { Addresses, Config } from "../../src/config.js";
 import { MAX_BLOB_BYTES } from "../../src/api/routes/files.js";
 import { authorizationStateAbi } from "../../src/api/routes/balance.js";
+import { erc1271Abi } from "../../src/chain/owner-sig.js";
 
 /**
  * A canned JSON-RPC endpoint, so the write doors can be driven without a chain.
@@ -61,6 +64,7 @@ export function testConfig(overrides: Partial<Config> = {}): Config {
     // No browser calls a node under test. Spec 02: an empty list registers no
     // CORS at all, which is the shipped default.
     corsOrigins: [],
+    siwxDomains: ["api.vorq.test"],
     maxBlobBytes: MAX_BLOB_BYTES,
     fileRetentionSeconds: 2_592_000,
     pinS3: {
@@ -117,13 +121,18 @@ export interface StubOptions {
   /**
    * `eth_getCode`, by address (lower-cased). Anything not named answers `0x`.
    *
-   * The payment doors read this about the payer before they pin or front gas: a
-   * code-bearing authorizer is validated by the payment token through ERC-1271,
-   * so its plain EOA authorization can never be collected. Without a stub that
-   * can *say* an account has code, that refusal is unreachable and the door's
-   * only observable behaviour is the happy path.
+   * An owner with code signs through ERC-1271 (`isValidSignature`, a view here);
+   * without a stub that can *say* an account has code, that path is unreachable.
    */
   code?: Record<string, Hex>;
+  /** If set, every `eth_getCode` throws this instead of answering. */
+  codeError?: () => unknown;
+  /**
+   * The deployless ERC-6492 validator — an `eth_call` with no `to` whose init
+   * code is viem's validator — given `(signer, hash, signature)`: the return
+   * data to answer, or a thrown error for the endpoint to report.
+   */
+  erc6492?: (args: readonly unknown[]) => Hex;
   /**
    * `JobRegistry.balanceOf` — the prepaid balance — by address (lower-cased).
    * Anything not named holds a thousand dollars, so a door that reads an owner's
@@ -284,6 +293,7 @@ const ABIS: { abi: Abi; names: Set<string> }[] = [
   { abi: askRegistryAbi as Abi, names: new Set<string>() },
   { abi: erc20Abi as Abi, names: new Set<string>() },
   { abi: authorizationStateAbi as Abi, names: new Set<string>() },
+  { abi: erc1271Abi as Abi, names: new Set<string>() },
 ];
 
 /**
@@ -299,9 +309,8 @@ const MUTATIONS = new Set([
   "fail",
   "setIdentity",
   "requestCapacity",
-  // The balance doors' two relays.
+  // The deposit door's relay.
   "deposit",
-  "withdraw",
   // The payout keeper's three.
   "payProvider",
   "payRelayer",
@@ -313,6 +322,8 @@ const MUTATIONS = new Set([
   // rather than reverts, so a simulate proves nothing (R29) — but the stub must
   // be able to express the call either way.
   "setAsks",
+  // The withdraw keeper's one call.
+  "withdraw",
   // The reclaim keeper's one call. Here for the same reason as the rest: it is a
   // mutation the node simulates before relaying, and a stub that answered it as
   // a view would make the keeper's whole lost-race path — the case where a
@@ -423,6 +434,7 @@ export function stubChain(config: Config, options: StubOptions = {}): StubChain 
           return hexQuantity(latest);
 
         case "eth_getCode": {
+          if (options.codeError !== undefined) throw options.codeError();
           const [address] = params as [string, string];
           return options.code?.[address.toLowerCase()] ?? "0x";
         }
@@ -464,7 +476,17 @@ export function stubChain(config: Config, options: StubOptions = {}): StubChain 
         case "eth_call": {
           // `from` and `blockNumber` are read rather than dropped: both carry a
           // load-bearing claim (see `simulatedFrom`).
-          const [call] = params as [{ to: Hex; data: Hex; from?: string }];
+          const [call] = params as [{ to?: Hex; data: Hex; from?: string }];
+          if (call.to === undefined) {
+            if (options.callError !== undefined) throw options.callError();
+            if (options.erc6492 === undefined || !call.data.startsWith(erc6492SignatureValidatorByteCode)) {
+              throw new Error("stub-chain: no stub for a deployless call");
+            }
+            const encoded = `0x${call.data.slice(erc6492SignatureValidatorByteCode.length)}` as Hex;
+            return options.erc6492(
+              decodeAbiParameters([{ type: "address" }, { type: "bytes32" }, { type: "bytes" }], encoded),
+            );
+          }
           const { abi, functionName, args } = decodeCall(call.data);
           const mutating = MUTATIONS.has(functionName);
           // Recorded before it can fail: the node *did* make this call, and a
@@ -493,6 +515,10 @@ export function stubChain(config: Config, options: StubOptions = {}): StubChain 
             const [holder] = args as [string];
             const held = options.tokenBalance?.[holder.toLowerCase()] ?? 1_000_000_000n;
             return encodeFunctionResult({ abi, functionName, result: held as never });
+          }
+          // No exit pending, unless a test says otherwise.
+          if (functionName === "exitAt" && !(functionName in views)) {
+            return encodeFunctionResult({ abi, functionName, result: 0n as never });
           }
           if (!(functionName in views)) {
             throw new Error(`stub-chain: no stub for view ${functionName}`);

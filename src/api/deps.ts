@@ -16,8 +16,7 @@ import type { Db } from "../db/db.js";
 import { viewRead } from "./chain-failure.js";
 
 export { chainGate, requireChain } from "./chain-failure.js";
-import { ApiError } from "./errors.js";
-import { readSession, type Session } from "./sessions.js";
+import { SIWX_HEADER, verifySignIn } from "./siwx.js";
 
 /**
  * Request types from the route schemas; reply types from nothing.
@@ -43,8 +42,8 @@ export type App = FastifyInstance<
 
 declare module "fastify" {
   interface FastifyRequest {
-    /** Set by {@link sessionGate}; `null` on a route that has none. */
-    session: Session | null;
+    /** The signed-in address's 20 bytes, set by {@link signInGate}; `null` on a route that has none. */
+    signer: Buffer | null;
   }
 }
 
@@ -60,47 +59,40 @@ export const addressOf = (bytes: Buffer): Address =>
   getAddress(`0x${bytes.toString("hex")}`) as Address;
 
 /**
- * The session behind `Authorization: Bearer vorq_sess_…`, or a 401.
+ * The address a `SIGN-IN-WITH-X` header signs in, or a `401 invalid_sign_in`
+ * (`./siwx.ts`).
  *
- * **This is a transport gate and nothing else.** It says a caller holds a token
- * this node minted; it says nothing about what that caller may authorise. On
- * `POST /evm/ops` the authority is the op signature the contracts verify, and a
- * valid session is never sufficient to relay an op somebody else signed — the
- * session and the signer are deliberately not compared, because comparing them
- * would suggest the session carried authority it does not have.
+ * **This is a transport gate and nothing else.** It says who is calling; it
+ * says nothing about what that caller may authorise. On `POST /evm/ops` the
+ * authority is the op signature the contracts verify, and the signer and the
+ * op's signer are deliberately not compared.
  */
-export async function requireSession(db: Db, request: FastifyRequest): Promise<Session> {
-  const header = request.headers.authorization ?? "";
-  const token = header.replace(/^Bearer\s+/i, "");
-  if (token === "" || token === header) {
-    throw new ApiError(
-      401,
-      "authentication",
-      "Missing or invalid session token; expected 'Authorization: Bearer vorq_sess_...'.",
-      null,
-      "invalid_session",
-    );
-  }
-  const session = await readSession(db, token);
-  if (session === null) {
-    throw new ApiError(401, "authentication", "Missing or expired session.", null, "invalid_session");
-  }
-  return session;
+export async function requireSignIn(
+  { config, chain }: RouteDeps,
+  request: FastifyRequest,
+): Promise<Buffer> {
+  const address = await verifySignIn(request.headers[SIWX_HEADER], {
+    domains: config.siwxDomains,
+    chainId: config.addresses.chainId,
+    chain,
+    now: Date.now(),
+  });
+  return Buffer.from(address.slice(2), "hex");
 }
 
 /**
- * {@link requireSession} as an `onRequest` hook, so a missing session is
- * answered `401` before the body is parsed or validated: an anonymous caller
- * learns nothing about what a well-formed request looks like.
+ * {@link requireSignIn} as an `onRequest` hook, so a caller that is not signed
+ * in is answered `401` before the body is parsed or validated: an anonymous
+ * caller learns nothing about what a well-formed request looks like.
  */
-export const sessionGate = (db: Db) => async (request: FastifyRequest) => {
-  request.session = await requireSession(db, request);
+export const signInGate = (deps: RouteDeps) => async (request: FastifyRequest) => {
+  request.signer = await requireSignIn(deps, request);
 };
 
-/** The session {@link sessionGate} set. */
-export function sessionOf(request: FastifyRequest): Session {
-  if (request.session === null) throw new Error("route reads a session it does not gate on");
-  return request.session;
+/** The signer {@link signInGate} set. */
+export function signerOf(request: FastifyRequest): Buffer {
+  if (request.signer === null) throw new Error("route reads a signer it does not gate on");
+  return request.signer;
 }
 
 /**
@@ -109,7 +101,7 @@ export function sessionOf(request: FastifyRequest): Session {
  * The projection answers first because it is free, and **the chain settles it
  * whenever the projection says no**. That asymmetry is the whole point: a miss
  * is the only answer that costs somebody something (a `403` on the op door, a
- * refused provider handshake), and the projection is allowed to be behind — it
+ * refused provider poll), and the projection is allowed to be behind — it
  * trails the head by design and by up to `READY_LAG_BLOCKS` even
  * while the node reports ready, so a provider that registered a minute ago is
  * legitimately absent from it. Confirming a miss against `idOf` costs one
@@ -135,7 +127,7 @@ export async function resolveProviderId(
 
   if (chain === undefined) return 0n;
   // R77, on the request path of three doors (`POST /evm/ops`, `PUT /evm/asks`,
-  // the provider handshake). This `eth_call` was bare: a dead endpoint answered
+  // the provider poll). This `eth_call` was bare: a dead endpoint answered
   // `500 internal_error, retryable=false` on all three, and on `PUT /evm/asks`
   // the route's own catch handed a reverting read to `sendFailure(…, "relayer")`,
   // whose relayer branch calls a revert a verdict — `400 invalid_request` for a

@@ -98,7 +98,7 @@ describe("job lifecycle", () => {
 
     // ---- the provider: a session, the advisory gate, then signed ops -------
 
-    const providerSession = await openSession(node, provider, "provider");
+    const providerSession = await openSession(node, provider);
 
     // The advisory pre-sign gate. Chain `eth_call`s only, no index reads (R22),
     // which is what makes it meaningful *during* the finality lag — precisely

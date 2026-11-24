@@ -255,7 +255,7 @@ export async function viewRead<T>(code: string, read: () => Promise<T>): Promise
  * absent from the inventory Plans 3 and 4 code against.
  *
  * **It lives here rather than in `api/deps.ts`, and that is the whole point**
- * (S5). `deps.ts` also houses `requireSession` and `resolveProviderId`, so it
+ * (S5). `deps.ts` also houses `resolveProviderId`, so it
  * imports `src/db/db.ts` — which put a `Db` one `import` line away from
  * `src/api/escrow.ts`, the file whose defining property is that `/release` never
  * reads Postgres (P7). Nothing called into it and the compiler would never have

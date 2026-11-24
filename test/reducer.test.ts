@@ -110,7 +110,7 @@ const TASK_CID = stringToHex("bafkreitaskcid");
 const RESULT_CID = stringToHex("bafkreiresultcid");
 
 /** Every table the reducer is allowed to write. `pins` and `quotes_live` are not derived (R44). */
-const DERIVED = ["allowlist", "asks_chain", "cursor", "jobs", "models", "providers"] as const;
+const DERIVED = ["allowlist", "asks_chain", "cursor", "jobs", "models", "owner_exits", "providers"] as const;
 
 /** The relay gas fee a `Posted` carries, in atomic units. */
 const GAS_FEE = 30_000n;
@@ -229,6 +229,12 @@ const settled = (
 const ended = (jobId: Hex, cause: number): Emit =>
   job(encodeLog(jobRegistryAbi, "Ended", { jobId, cause }));
 
+const withdrawRequested = (owner: Address, exitAt: bigint): Emit =>
+  job(encodeLog(jobRegistryAbi, "WithdrawRequested", { owner, exitAt }));
+
+const withdrawn = (owner: Address, amount: bigint): Emit =>
+  job(encodeLog(jobRegistryAbi, "Withdrawn", { owner, amount }));
+
 const providerRegistered = (providerId: number, operator: Address = OPERATOR): Emit =>
   registry(
     encodeLog(providerRegistryAbi, "ProviderRegistered", {
@@ -336,6 +342,8 @@ describe("decodeLog", () => {
       [claimed(JOB_A), "Claimed"],
       [settled(JOB_A), "Settled"],
       [ended(JOB_A, 2), "Ended"],
+      [withdrawRequested(OWNER, EXPIRES), "WithdrawRequested"],
+      [withdrawn(OWNER, 5n), "Withdrawn"],
       [providerRegistered(1), "ProviderRegistered"],
       [listedChanged(1, false), "ListedChanged"],
       [capacityChanged(1, 5, 2), "CapacityChanged"],
@@ -742,6 +750,34 @@ describe.skipIf(!TEST_DATABASE_URL)("reduceRange", () => {
 
       const { rows } = await db.query<{ count: bigint }>("SELECT count(*) FROM jobs");
       expect(rows[0]?.count).toBe(0n);
+    });
+  });
+
+  describe("owner exits", () => {
+    const exits = async () =>
+      (await db.query<{ owner: Buffer; exit_at: bigint }>("SELECT owner, exit_at FROM owner_exits ORDER BY owner"))
+        .rows;
+
+    it("holds an owner's exitAt from WithdrawRequested until Withdrawn", async () => {
+      await reduceRange(db, stream([withdrawRequested(OWNER, 1_700_086_400n)]), 1n);
+      expect(await exits()).toEqual([{ owner: bytes(OWNER), exit_at: 1_700_086_400n }]);
+
+      await reduceRange(db, stream([withdrawn(OWNER, 42n)], 2n), 2n);
+      expect(await exits()).toEqual([]);
+    });
+
+    it("takes a later request after the exit was paid, and steps over a Withdrawn with no row", async () => {
+      await reduceRange(
+        db,
+        stream([
+          withdrawn(OPERATOR, 0n),
+          withdrawRequested(OWNER, 100n),
+          withdrawn(OWNER, 1n),
+          withdrawRequested(OWNER, 500n),
+        ]),
+        4n,
+      );
+      expect(await exits()).toEqual([{ owner: bytes(OWNER), exit_at: 500n }]);
     });
   });
 
@@ -1331,6 +1367,9 @@ describe.skipIf(!TEST_DATABASE_URL)("reduceRange", () => {
         claimed(JOB_B, 4),
         ended(JOB_B, 3),
         ended(JOB_C, 2),
+        withdrawRequested(OPERATOR, 1_700_086_400n),
+        withdrawRequested(OWNER, 1_700_000_000n),
+        withdrawn(OWNER, 9n),
       ]);
       const toBlock = BigInt(range.length);
 

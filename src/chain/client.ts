@@ -94,11 +94,6 @@ export interface Chain {
   /** One block's header, by number. */
   header(block: bigint): Promise<Header>;
   /**
-   * Whether one account carries code at `latest`. See {@link hasCodeAt} — the
-   * payment doors ask this about the payer before they pin or front gas.
-   */
-  hasCode(address: Address): Promise<boolean>;
-  /**
    * Signs and broadcasts one transaction from the relayer account — **one at a
    * time, process-wide** (R66).
    *
@@ -216,27 +211,6 @@ function relayerAccount(relayerKey: string): PrivateKeyAccount {
  */
 export async function headBlockOf(reader: ChainReader): Promise<bigint> {
   return readerOf(reader).getBlockNumber({ cacheTime: 0 });
-}
-
-/**
- * Whether `address` carries code at `latest`.
- *
- * **This is a money-path question, not a curiosity.** The payment token validates
- * `receiveWithAuthorization` through `SignatureChecker`, which routes an
- * authorizer *with code* to ERC-1271 `isValidSignature` and never to `ecrecover`.
- * A plain EOA signature from an account carrying an EIP-7702 delegation — or from
- * a smart account — therefore recovers correctly off chain and fails inside the
- * token on chain. `POST /v1/deposits` reads this before it simulates.
- *
- * `blockTag: "latest"` and no memo, deliberately: 7702 code appears and
- * disappears with a single transaction the wallet makes, so an answer older than
- * this request is an answer about a different account.
- */
-export async function hasCodeAt(reader: ChainReader, address: Address): Promise<boolean> {
-  const code = await readerOf(reader).getCode({ address, blockTag: "latest" });
-  // viem answers an account with no code as `undefined`; some endpoints answer
-  // `0x`. Both mean the same thing and neither is code.
-  return code !== undefined && code !== "0x";
 }
 
 /**
@@ -411,7 +385,6 @@ export function makeChain(config: Config, transport?: Transport): Chain {
     },
     blockHash: async (block) => (await publicClient.getBlock({ blockNumber: block })).hash,
     header: async (block) => headerOf(await publicClient.getBlock({ blockNumber: block })),
-    hasCode: (address) => hasCodeAt(publicClient, address),
     relay,
   };
 }

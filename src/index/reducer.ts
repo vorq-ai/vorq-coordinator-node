@@ -217,6 +217,25 @@ export async function applyEvent(
       return;
     }
 
+    case "WithdrawRequested": {
+      const a = event.args;
+      // An absolute assignment: the chain refuses a second request while one is
+      // pending, and a replay writes the same `exitAt` again.
+      await db.query(
+        `INSERT INTO owner_exits (owner, exit_at) VALUES ($1, $2)
+         ON CONFLICT (owner) DO UPDATE SET exit_at = EXCLUDED.exit_at`,
+        [bytea(a.owner), a.exitAt],
+      );
+      return;
+    }
+
+    case "Withdrawn": {
+      // `withdraw` clears `exitAt`. No existence check: a replay of the range
+      // deletes a row it already deleted.
+      await db.query("DELETE FROM owner_exits WHERE owner = $1", [bytea(event.args.owner)]);
+      return;
+    }
+
     // -- ProviderRegistry -------------------------------------------------
     case "ProviderRegistered": {
       const a = event.args;

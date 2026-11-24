@@ -4,11 +4,11 @@ import { Type, type Static } from "typebox";
 import { batchCounts, batchStatus } from "../../batches/fold.js";
 import { batchObject } from "../../batches/object.js";
 import { batchLineStates, listBatches, readBatch, type BatchRecord } from "../../batches/store.js";
-import { sessionGate, sessionOf, type App, type RouteDeps } from "../deps.js";
+import { signInGate, signerOf, type App, type RouteDeps } from "../deps.js";
 import { ApiError } from "../errors.js";
 import {
   AsOfBlock,
-  BEARER,
+  SIGN_IN,
   errors,
   HexOut,
   Int,
@@ -218,17 +218,17 @@ export function batchCreateRoute(app: App, deps: RouteDeps): void {
   app.post(
     "/v1/batches",
     {
-      onRequest: sessionGate(deps.db),
+      onRequest: signInGate(deps),
       schema: {
         tags: ["batches"],
         summary: "Create a batch, or plan one",
-        security: BEARER,
+        security: SIGN_IN,
         body: BatchBody,
         response: { 200: Batch, 402: PlanResponse, ...errors(400, 401) },
       },
     },
     async (request, reply) => {
-    const session = sessionOf(request);
+    const signer = signerOf(request);
     const body = request.body;
 
     // ---- the plan: no file yet, so nothing signed ---------------------------
@@ -281,7 +281,7 @@ export function batchCreateRoute(app: App, deps: RouteDeps): void {
     // input and another's.
     const { rows: files } = await deps.db.query<{ file_id: string }>(
       "SELECT file_id FROM files WHERE file_id = $1 AND owner = $2 AND purpose = 'batch'",
-      [inputFileId, session.address],
+      [inputFileId, signer],
     );
     const unknownInputFile = (): ApiError =>
       new ApiError(
@@ -321,7 +321,7 @@ export function batchCreateRoute(app: App, deps: RouteDeps): void {
        VALUES ($1, $2, $3, $4, $5, 'validating', $6, $7, $8::jsonb)`,
       [
         batchId,
-        session.address,
+        signer,
         endpoint,
         window,
         inputFileId,
@@ -331,7 +331,7 @@ export function batchCreateRoute(app: App, deps: RouteDeps): void {
       ],
     );
 
-    const row = await readBatch(deps.db, batchId, session.address);
+    const row = await readBatch(deps.db, batchId, signer);
     return reply.code(200).send(batchObject(row as BatchRecord, batchCounts([]), created));
     },
   );
@@ -342,10 +342,10 @@ export function batchRoutes(
   deps: RouteDeps,
   asOfBlock: () => Promise<bigint | null>,
 ): void {
-  const gate = sessionGate(deps.db);
+  const gate = signInGate(deps);
   const owned = async (request: FastifyRequest, batchId: string): Promise<BatchRecord> => {
-    const session = sessionOf(request);
-    const row = await readBatch(deps.db, batchId, session.address);
+    const signer = signerOf(request);
+    const row = await readBatch(deps.db, batchId, signer);
     // 404 for a stranger's batch as well as a missing one, for `invalid_input_file`'s
     // reason: a 403 confirms the id is real.
     if (row === null) throw new ApiError(404, "not_found", `No such batch: ${batchId}`);
@@ -360,7 +360,7 @@ export function batchRoutes(
         tags: ["batches"],
         summary: "List batches",
         description: "The caller's batches, newest first; page with `after`.",
-        security: BEARER,
+        security: SIGN_IN,
         querystring: Type.Object({
           limit: Type.Optional(Uint32({ minimum: 1, maximum: MAX_LIMIT, default: DEFAULT_LIMIT })),
           after: Type.Optional(Type.String({ description: "The last id of the previous page." })),
@@ -379,14 +379,14 @@ export function batchRoutes(
       },
     },
     async (request) => {
-    const session = sessionOf(request);
+    const signer = signerOf(request);
     const asOf = await asOfBlock();
     const limit = request.query.limit ?? DEFAULT_LIMIT;
     const after = request.query.after ?? null;
 
     // One more than asked for: `has_more` is whether a further page exists, and
     // the alternative is a `count(*)` over the caller's whole history per page.
-    const rows = await listBatches(deps.db, session.address, limit + 1, after);
+    const rows = await listBatches(deps.db, signer, limit + 1, after);
     const page = rows.slice(0, limit);
     const now = nowSeconds();
     const data = await Promise.all(
@@ -414,7 +414,7 @@ export function batchRoutes(
         tags: ["batches"],
         summary: "Read a batch",
         description: "Status and counts are folded from the member jobs on every read.",
-        security: BEARER,
+        security: SIGN_IN,
         params: BatchId,
         response: { 200: BatchRead, ...errors(401, 404, 503) },
       },
@@ -437,7 +437,7 @@ export function batchRoutes(
         description:
           "Stops lines that are still open; a claimed line runs to its own end. " +
           "Refused `400 batch_not_cancellable` once the batch has finished.",
-        security: BEARER,
+        security: SIGN_IN,
         params: BatchId,
         response: { 200: BatchRead, ...errors(400, 401, 404, 503) },
       },

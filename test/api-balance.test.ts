@@ -3,10 +3,13 @@ import { decodeFunctionData, getAddress, type Hex } from "viem";
 import { afterEach, describe, expect, it } from "vitest";
 import { jobRegistryAbi } from "../src/abi/jobRegistry.js";
 import { buildApp } from "../src/api/app.js";
+import { MAX_OWNER_SIG_BYTES } from "../src/api/schemas/common.js";
 import type { Config } from "../src/config.js";
 import type { Db } from "../src/db/db.js";
 import type { Indexer, IndexerStatus } from "../src/index/indexer.js";
+import { SIGNER, signIn } from "./support/siwx.js";
 import {
+  ADDRESSES,
   stubChain,
   testConfig,
   unreachableEndpoint,
@@ -16,8 +19,7 @@ import {
 } from "./support/stub-chain.js";
 
 /**
- * `GET /v1/balance`, `POST /v1/deposits` and `POST /v1/withdrawals` — the
- * prepaid balance.
+ * `GET /v1/balance` and `POST /v1/deposits` — the prepaid balance.
  *
  * Driven against the canned endpoint and an in-memory store, so every assertion
  * is about what the node read and what it would have sent: "nothing was
@@ -25,9 +27,10 @@ import {
  * decoded back out of the signed transaction.
  */
 
-const OWNER = getAddress(`0x${"66".repeat(20)}`);
-const SESSION = "vorq_sess_0123456789abcdef0123456789abcdef";
+const OWNER = SIGNER.address;
 const SIG = `0x${"ab".repeat(65)}` as Hex;
+/** A contract wallet's signature: longer than a key's, inside the bound. */
+const LONG_SIG = `0x${"cd".repeat(736)}` as Hex;
 const NONCE = `0x${"5e".repeat(32)}` as Hex;
 
 /** A held order of {@link OWNER}'s: cap 6000, so it locks 6000 + 60 (100 bps) + 10 000 gas fee. */
@@ -41,25 +44,9 @@ const stubIndexer = (): Indexer => ({
   stop: async () => undefined,
 });
 
-/** Sessions, and the open-orders sum `openObligations` reads. */
+/** The open-orders sum `openObligations` reads. */
 function stubDb(held: number): Db {
   const query = (async (text: string, params?: readonly unknown[]) => {
-    if (text.includes("FROM sessions")) {
-      return {
-        rows:
-          params?.[0] === SESSION
-            ? [
-                {
-                  token: SESSION,
-                  address: Buffer.from(OWNER.slice(2), "hex"),
-                  role: "client",
-                  provider_id: null,
-                  expires_at: 4_102_444_800n,
-                },
-              ]
-            : [],
-      };
-    }
     if (text.includes("FROM jobs") && text.includes("order_sig IS NOT NULL")) {
       const owner = params?.[0] as Buffer;
       const mine = owner.equals(Buffer.from(OWNER.slice(2), "hex"));
@@ -123,7 +110,7 @@ function build(
   return { app, stub };
 }
 
-const auth = { authorization: `Bearer ${SESSION}` };
+const auth = await signIn(SIGNER, { chainId: ADDRESSES.chainId });
 
 const depositBody = (overrides: Record<string, unknown> = {}) => ({
   owner: OWNER,
@@ -134,20 +121,12 @@ const depositBody = (overrides: Record<string, unknown> = {}) => ({
   ...overrides,
 });
 
-const withdrawBody = (overrides: Record<string, unknown> = {}) => ({
-  owner: OWNER,
-  amount: "0.01",
-  issued_at: Math.floor(Date.now() / 1000),
-  signature: SIG,
-  ...overrides,
-});
-
 const decoded = (data: Hex) => decodeFunctionData({ abi: jobRegistryAbi, data });
 
 describe("GET /v1/balance", () => {
   it("answers the chain's balance, the open orders' reservation and what is left", async () => {
     const { app, stub } = build({ balance: 50_000n, held: 2 });
-    const res = await app.inject({ method: "GET", url: `/v1/balance?owner=${OWNER}`, headers: auth });
+    const res = await app.inject({ method: "GET", url: "/v1/balance", headers: auth });
     expect(res.statusCode).toBe(200);
     expect(res.json()).toEqual({
       owner: OWNER,
@@ -155,6 +134,7 @@ describe("GET /v1/balance", () => {
       reserved: "0.03212",
       available: "0.01788",
       deposit_fee: "0.002",
+      exit_at: null,
     });
     // The balance is the registry's, never the token's.
     const reads = stub.requests.filter((r) => r.method === "eth_call");
@@ -168,22 +148,51 @@ describe("GET /v1/balance", () => {
     expect(2n * HELD_LOCK).toBe(32_120n);
   });
 
+  it("answers the pending withdrawal's exit_at, read from the registry for the signed-in owner", async () => {
+    const exits: string[] = [];
+    const { app } = build({
+      chain: {
+        views: {
+          feeBps: 100,
+          gasFee: 10_000n,
+          depositFee: 2_000n,
+          exitAt: ([owner]: readonly unknown[]) => {
+            exits.push(String(owner).toLowerCase());
+            return 1_800_086_400n;
+          },
+        },
+      },
+    });
+    const res = await app.inject({ method: "GET", url: "/v1/balance", headers: auth });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({ owner: OWNER, exit_at: 1_800_086_400 });
+    expect(exits).toEqual([OWNER.toLowerCase()]);
+  });
+
   it("floors available at 0 when the open orders reserve more than the balance", async () => {
     const { app } = build({ balance: 10_000n, held: 1 });
-    const res = await app.inject({ method: "GET", url: `/v1/balance?owner=${OWNER}`, headers: auth });
+    const res = await app.inject({ method: "GET", url: "/v1/balance", headers: auth });
     expect(res.json()).toMatchObject({ balance: "0.01", reserved: "0.01606", available: "0" });
   });
 
-  it("refuses a caller with no session", async () => {
+  it("reads the signed-in wallet's balance and nobody else's", async () => {
+    const { app } = build({ held: 1 });
+    const other = getAddress(`0x${"66".repeat(20)}`);
+    const res = await app.inject({ method: "GET", url: `/v1/balance?owner=${other}`, headers: auth });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({ owner: OWNER, reserved: "0.01606" });
+  });
+
+  it("refuses a caller with no sign-in", async () => {
     const { app, stub } = build();
-    const res = await app.inject({ method: "GET", url: `/v1/balance?owner=${OWNER}` });
+    const res = await app.inject({ method: "GET", url: "/v1/balance" });
     expect(res.statusCode).toBe(401);
     expect(stub.requests.filter((r) => r.method === "eth_call")).toHaveLength(0);
   });
 
   it("answers 503 retryably when the balance cannot be read", async () => {
     const { app } = build({ chain: { callError: unreachableEndpoint } });
-    const res = await app.inject({ method: "GET", url: `/v1/balance?owner=${OWNER}`, headers: auth });
+    const res = await app.inject({ method: "GET", url: "/v1/balance", headers: auth });
     expect(res.statusCode).toBe(503);
     expect(res.headers["x-vorq-retryable"]).toBe("true");
   });
@@ -238,12 +247,49 @@ describe("POST /v1/deposits", () => {
     expect(stub.broadcasts).toHaveLength(0);
   });
 
-  it("refuses an owner carrying code before it simulates anything", async () => {
+  it("relays a contract wallet's long authorization for the token to check through ERC-1271", async () => {
     const { app, stub } = build({ chain: { code: { [OWNER.toLowerCase()]: "0xef0100" } } });
+    const res = await app.inject({
+      method: "POST",
+      url: "/v1/deposits",
+      headers: auth,
+      payload: depositBody({ auth_sig: LONG_SIG }),
+    });
+    expect(res.statusCode).toBe(200);
+    expect(decoded(stub.relayed[0] as Hex).args[4]).toBe(LONG_SIG);
+  });
+
+  it("answers wallet_not_deployed for a long authorization from an owner with no code, simulating nothing", async () => {
+    const { app, stub } = build();
+    const res = await app.inject({
+      method: "POST",
+      url: "/v1/deposits",
+      headers: auth,
+      payload: depositBody({ auth_sig: LONG_SIG }),
+    });
+    expect(res.statusCode).toBe(409);
+    expect(res.json().error).toMatchObject({ code: "wallet_not_deployed", param: "owner" });
+    expect(stub.requests.filter((r) => r.method === "eth_call")).toHaveLength(0);
+  });
+
+  it("reads no code for a 65-byte authorization: the token decides it", async () => {
+    const { app, stub } = build();
     const res = await app.inject({ method: "POST", url: "/v1/deposits", headers: auth, payload: depositBody() });
+    expect(res.statusCode).toBe(200);
+    expect(stub.requests.filter((r) => r.method === "eth_getCode")).toHaveLength(0);
+  });
+
+  it("refuses an authorization past MAX_OWNER_SIG_BYTES before any chain call", async () => {
+    const { app, stub } = build();
+    const res = await app.inject({
+      method: "POST",
+      url: "/v1/deposits",
+      headers: auth,
+      payload: depositBody({ auth_sig: `0x${"ab".repeat(MAX_OWNER_SIG_BYTES + 1)}` }),
+    });
     expect(res.statusCode).toBe(400);
-    expect(res.json().error).toMatchObject({ code: "payer_has_code", param: "owner" });
-    expect(stub.simulated).toHaveLength(0);
+    expect(res.json().error.param).toBe("auth_sig");
+    expect(stub.requests).toHaveLength(0);
   });
 
   it("503s an endpoint that answers nothing, retryably, and relays nothing", async () => {
@@ -267,7 +313,7 @@ describe("POST /v1/deposits", () => {
     expect(stub.requests.filter((r) => r.method === "eth_call")).toHaveLength(0);
   });
 
-  it("refuses a caller with no session", async () => {
+  it("refuses a caller with no sign-in", async () => {
     const { app, stub } = build();
     const res = await app.inject({ method: "POST", url: "/v1/deposits", payload: depositBody() });
     expect(res.statusCode).toBe(401);
@@ -287,89 +333,5 @@ describe("POST /v1/deposits", () => {
     const third = await send();
     expect(third.statusCode).toBe(429);
     expect(third.json().error.type).toBe("rate_limit_exceeded");
-  });
-});
-
-describe("POST /v1/withdrawals", () => {
-  it("relays withdraw(owner, amount, issuedAt, sig) and answers the balance", async () => {
-    const body = withdrawBody();
-    const { app, stub } = build({ balance: 50_000n, held: 1 });
-    const res = await app.inject({ method: "POST", url: "/v1/withdrawals", headers: auth, payload: body });
-    expect(res.statusCode).toBe(200);
-    expect(res.json()).toMatchObject({ owner: OWNER, reserved: "0.01606" });
-    const call = decoded(stub.relayed[0] as Hex);
-    expect(call.functionName).toBe("withdraw");
-    expect(call.args).toEqual([OWNER, 10_000n, BigInt(body.issued_at), SIG]);
-  });
-
-  it("refuses more than available — the balance less what open orders reserve — and simulates nothing", async () => {
-    // 50 000 held, 16 060 reserved: 33 940 available.
-    const { app, stub } = build({ balance: 50_000n, held: 1 });
-    const res = await app.inject({
-      method: "POST",
-      url: "/v1/withdrawals",
-      headers: auth,
-      payload: withdrawBody({ amount: "0.033941" }),
-    });
-    expect(res.statusCode).toBe(409);
-    expect(res.json().error).toMatchObject({ code: "insufficient_balance", param: "amount" });
-    expect(stub.simulated).toHaveLength(0);
-
-    const exact = await app.inject({
-      method: "POST",
-      url: "/v1/withdrawals",
-      headers: auth,
-      payload: withdrawBody({ amount: "0.03394" }),
-    });
-    expect(exact.statusCode).toBe(200);
-  });
-
-  it("refuses an issued_at outside ±600 s as StaleOp, before any chain call", async () => {
-    const { app, stub } = build();
-    const res = await app.inject({
-      method: "POST",
-      url: "/v1/withdrawals",
-      headers: auth,
-      payload: withdrawBody({ issued_at: Math.floor(Date.now() / 1000) - 601 }),
-    });
-    expect(res.statusCode).toBe(409);
-    expect(res.json().error.code).toBe("StaleOp");
-    expect(stub.requests.filter((r) => r.method === "eth_call")).toHaveLength(0);
-  });
-
-  it("409s a signature the chain refuses, by the contract's own name", async () => {
-    const { app, stub } = build({ simulate: () => ({ kind: "revert", errorName: "InvalidWithdrawSignature" }) });
-    const res = await app.inject({ method: "POST", url: "/v1/withdrawals", headers: auth, payload: withdrawBody() });
-    expect(res.statusCode).toBe(409);
-    expect(res.json().error.code).toBe("InvalidWithdrawSignature");
-    expect(stub.broadcasts).toHaveLength(0);
-  });
-
-  it("counts withdrawals and deposits against one MONEY_RATE_LIMIT, apart from JOB_RATE_LIMIT", async () => {
-    // JOB_RATE_LIMIT unlimited: the money limit is its own.
-    const { app, stub } = build({ config: { moneyRateLimit: 2, jobRateLimit: 0 } });
-    const deposit = () => app.inject({ method: "POST", url: "/v1/deposits", headers: auth, payload: depositBody() });
-    const withdraw = () =>
-      app.inject({ method: "POST", url: "/v1/withdrawals", headers: auth, payload: withdrawBody() });
-
-    expect((await deposit()).statusCode).toBe(200);
-    expect((await withdraw()).statusCode).toBe(200);
-    const third = await withdraw();
-    expect(third.statusCode).toBe(429);
-    expect(third.json().error.type).toBe("rate_limit_exceeded");
-    expect((await deposit()).statusCode).toBe(429);
-    expect(stub.broadcasts).toHaveLength(2);
-  });
-
-  it("refuses a zero amount", async () => {
-    const { app } = build();
-    const res = await app.inject({
-      method: "POST",
-      url: "/v1/withdrawals",
-      headers: auth,
-      payload: withdrawBody({ amount: "0" }),
-    });
-    expect(res.statusCode).toBe(400);
-    expect(res.json().error.param).toBe("amount");
   });
 });

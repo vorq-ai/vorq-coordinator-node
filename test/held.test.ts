@@ -51,6 +51,9 @@ const CURSOR = 4242n;
 const POSTED_BLOCK = 5000n;
 
 const word = (fill: string): Hex => `0x${fill.repeat(32)}`;
+const never = (): never => {
+  throw new Error("the event did not decode");
+};
 const sig = (fill: string): Hex => `0x${fill.repeat(65)}`;
 const bytes = (hex: Hex): Buffer => Buffer.from(hex.slice(2), "hex");
 
@@ -131,7 +134,7 @@ describe.skipIf(!TEST_DATABASE_URL)("held orders", () => {
   });
 
   beforeEach(async () => {
-    for (const table of ["job_leases", "jobs", "cursor"]) await db.query(`DELETE FROM ${table}`);
+    for (const table of ["job_leases", "jobs", "cursor", "owner_exits"]) await db.query(`DELETE FROM ${table}`);
     await db.query(
       `INSERT INTO cursor (id, block_number, block_hash) VALUES (1, $1, '0x${"be".repeat(32)}')`,
       [CURSOR],
@@ -227,6 +230,33 @@ describe.skipIf(!TEST_DATABASE_URL)("held orders", () => {
       order_sig: null,
       gas_fee: 30_000n,
     });
+  });
+
+  it("ends an exiting owner's held orders at the poll instead of leasing them", async () => {
+    const STRANGER: Address = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const exiting = order("a1");
+    const leased = order("a2");
+    const other = { ...order("a3"), owner: STRANGER };
+    for (const held of [exiting, leased, other]) await holdOrder(db, held);
+    // A lease another provider took before the exit was indexed goes with its order.
+    await db.query(
+      "INSERT INTO job_leases (job_id, provider_id, expires_at) VALUES ($1, 9, now() + interval '2 minutes')",
+      [bytes(leased.jobId)],
+    );
+    await applyEvent(
+      db,
+      decodeLog(eventLog("WithdrawRequested", { owner: OWNER, exitAt: 1_800_086_400n })) ?? never(),
+      POSTED_BLOCK,
+    );
+
+    expect(await lease(3n, 5n)).toBe(1);
+
+    for (const held of [exiting, leased]) {
+      expect(await row(held)).toMatchObject({ state: 3, ended_because: 2 });
+      expect(await leaseOf(held)).toBeUndefined();
+    }
+    expect(await row(other)).toMatchObject({ state: 0 });
+    expect((await leaseOf(other))?.provider_id).toBe(3n);
   });
 
   describe("takeForClaim", () => {
@@ -383,6 +413,25 @@ describe.skipIf(!TEST_DATABASE_URL)("held orders", () => {
 
       expect(await cancelHeld(db, held.jobId, yes, no)).toBe("cancelled");
       expect(await leaseOf(held)).toBeUndefined();
+    });
+
+    it("checks the signature before it locks the row, so a claim never waits on that read", async () => {
+      const held = order("a1");
+      await holdOrder(db, held);
+      let lockable: boolean | undefined;
+
+      // The signature check is chain reads. While it runs, a claim's transaction
+      // takes the row lock without waiting.
+      const signedBy = async () => {
+        lockable = await db.tx(async (tx) => {
+          await tx.query("SELECT 1 FROM jobs WHERE job_id = $1 FOR UPDATE NOWAIT", [bytes(held.jobId)]);
+          return true;
+        });
+        return true;
+      };
+
+      expect(await cancelHeld(db, held.jobId, signedBy, no)).toBe("cancelled");
+      expect(lockable).toBe(true);
     });
 
     it("waits on a claim holding the row lock, then sees its lease", async () => {

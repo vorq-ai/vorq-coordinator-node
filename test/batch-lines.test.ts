@@ -6,7 +6,7 @@ import { admitLine, type LineContext } from "../src/batches/lines.js";
 import { commitmentOf, CONTAINER_TAG, SEED_WRAP_BYTES } from "../src/container.js";
 import type { Db } from "../src/db/db.js";
 import { EIP712_NAMES, feeOf } from "../src/orders.js";
-import { testConfig } from "./support/stub-chain.js";
+import { stubChain, testConfig, unreachableEndpoint } from "./support/stub-chain.js";
 
 /**
  * One input-file line, admitted or skipped.
@@ -99,6 +99,7 @@ const orderDomain = {
 
 const orderTypes = {
   Order: [
+    { name: "owner", type: "address" },
     { name: "c", type: "bytes32" },
     { name: "modelId", type: "uint32" },
     { name: "slaSecs", type: "uint32" },
@@ -117,6 +118,7 @@ const signOrder = (t: Terms, signer = owner): Promise<Hex> =>
     types: orderTypes,
     primaryType: "Order",
     message: {
+      owner: signer.address,
       c: t.c,
       modelId: Number(t.modelId),
       slaSecs: Number(t.slaSecs),
@@ -168,6 +170,7 @@ const context = (overrides: Partial<LineContext> = {}): LineContext => ({
   endpoint: "/v1/responses",
   owner: BATCH_OWNER,
   addresses: config.addresses,
+  chain: stubChain(config).chain,
   now: NOW,
   gasFee: GAS_FEE,
   feeBps: FEE_BPS,
@@ -348,6 +351,23 @@ describe("admitting one input-file line", () => {
 
   it("skips a line whose order signature recovers to somebody else", async () => {
     expect(await skipCode(await line({ orderSigner: stranger }))).toBe("invalid_order_signature");
+  });
+
+  it("checks a contract wallet's line through ERC-1271, and skips it when the wallet refuses", async () => {
+    const withCode = (answer: string) =>
+      context({
+        chain: stubChain(config, { code: { [owner.address.toLowerCase()]: "0x6080" }, views: { isValidSignature: answer } }).chain,
+      });
+    const long = await line({ patch: { signature: `0x${"cd".repeat(736)}` } });
+    expect(await skipCode(long, withCode("0x1626ba7e"))).toBe(null);
+    expect(await skipCode(long, withCode("0x00000000"))).toBe("invalid_order_signature");
+    // The same signature from an owner with no code: a wallet not yet deployed.
+    expect(await skipCode(long)).toBe("wallet_not_deployed");
+  });
+
+  it("throws, rather than skips, when the owner's code cannot be read: the batch is retried", async () => {
+    const ctx = context({ chain: stubChain(config, { codeError: unreachableEndpoint }).chain });
+    await expect(admitLine(await line(), ctx)).rejects.toMatchObject({ status: 503 });
   });
 
   it("skips a line that states no amount: a line is never a challenge", async () => {

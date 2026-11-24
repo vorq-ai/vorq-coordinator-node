@@ -1,4 +1,5 @@
 import type { Queryable } from "../db/db.js";
+import { HELD } from "./held.js";
 
 /**
  * The provider poll's side of the matcher: a work queue with a visibility
@@ -19,6 +20,10 @@ import type { Queryable } from "../db/db.js";
  * LOCKED`, so two nodes on one database consider disjoint rows, and the lease
  * is inserted `ON CONFLICT DO NOTHING`, so a job can never hold two — whoever
  * wrote first keeps it.
+ *
+ * An owner that requested its withdrawal (`owner_exits`) can be claimed by
+ * nobody — `claim` reverts `OwnerExiting` — so its held orders are ended as
+ * cancelled here rather than leased, and no provider retries them.
  */
 export interface LeaseRequest {
   providerId: bigint;
@@ -37,6 +42,15 @@ export async function leaseOpenJobs(tx: Queryable, request: LeaseRequest): Promi
 
   // Lapsed leases go first, so a job somebody sat on is offered again.
   await tx.query("DELETE FROM job_leases WHERE expires_at <= now()");
+
+  await tx.query(
+    `WITH ended AS (
+       UPDATE jobs SET state = 3, ended_because = 2
+        WHERE state = 0 AND ${HELD} AND owner IN (SELECT owner FROM owner_exits)
+        RETURNING job_id
+     )
+     DELETE FROM job_leases WHERE job_id IN (SELECT job_id FROM ended)`,
+  );
 
   // What the caller still holds on this book counts against `free`: a daemon
   // that polls twice before claiming is not handed twice its slots.

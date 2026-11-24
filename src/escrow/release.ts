@@ -235,9 +235,7 @@ async function releaseRow(db: Queryable, jobId: Hex): Promise<ReleaseRow | null>
 /**
  * The EIP-712 domain a release request is signed in.
  *
- * **Three namespaces, and none of them may overlap.** The session handshake signs
- * `{name:"VORQ", version:"1", chainId:1}`, an off-chain auth artifact; the two
- * registries verify `{name:"VORQ", version:"2", chainId, verifyingContract}`, an
+ * **Namespaces that may not overlap.** The two registries verify `{name:"VORQ", version:"2", chainId, verifyingContract}`, an
  * on-chain order or op. This is a third thing again — an off-chain request to a
  * *specific node on a specific deployment*, asking for key material — so it takes
  * its own name and carries the real `chainId`.
