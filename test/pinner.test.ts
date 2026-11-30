@@ -1013,11 +1013,11 @@ describe("the rebuild path's drop set", () => {
     // book, no chain log carries it, and dropping it leaves every batch naming an input
     // file this node can no longer resolve to an object.
     // `provider_names` holds names an operator set by hand; no chain log carries one.
-    for (const preserved of ["batch_lines", "batches", "files", "pins", "provider_names", "quotes_live"]) {
+    for (const preserved of ["batch_lines", "batches", "files", "pins", "provider_endpoints", "provider_names", "quotes_live", "sync_holds"]) {
       expect(DROPPABLE).not.toContain(preserved);
       expect(PRESERVED).toContain(preserved);
     }
-    expect(PRESERVED).toEqual(["batch_lines", "batches", "files", "pins", "provider_names", "quotes_live"]);
+    expect(PRESERVED).toEqual(["batch_lines", "batches", "files", "pins", "provider_endpoints", "provider_names", "quotes_live", "sync_holds"]);
   });
 
   it("classifies every table the migrations declare exactly once", () => {

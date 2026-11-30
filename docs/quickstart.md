@@ -55,7 +55,8 @@ curl -s "$VORQ/evm/chain" | tee chain.json | jq
   "token_domain": { "name": "…", "version": "…" },
   "head_block": 12345672,
   "block_time_ms": 2000,
-  "fee_bps": 100
+  "fee_bps": 100,
+  "sync_consent_secs": 259200
 }
 ```
 

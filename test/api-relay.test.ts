@@ -168,15 +168,17 @@ describe("chain-backed routes", () => {
       block_time_ms: 60_000,
       // A JSON number, like every other basis-point value on this wire.
       fee_bps: 100,
+      // `SYNC_CONSENT`, the registry's constant.
+      sync_consent_secs: 259_200,
     });
     // No `as_of_block` (R28): nothing here came from the index.
     expect(Object.keys(res.json())).not.toContain("as_of_block");
-    // `fee_bps` came off a cell that is built once and kept, so a second caller
+    // `fee_bps` and `sync_consent_secs` came off cells that are built once and kept, so a second caller
     // on this public door is answered from memory rather than buying another
-    // `eth_call`. A `chainParams` rebuilt inside the handler makes this 2.
+    // `eth_call`. A `chainParams` rebuilt inside the handler makes this 4.
     const again = await server.inject({ method: "GET", url: "/evm/chain" });
     expect(again.json().fee_bps).toBe(100);
-    expect(stub.requests.filter((r) => r.method === "eth_call")).toHaveLength(1);
+    expect(stub.requests.filter((r) => r.method === "eth_call")).toHaveLength(2);
     // And it was resolved by asking the endpoint, on this request.
     expect(stub.requests.filter((r) => r.method === "eth_blockNumber")).toHaveLength(2);
   });

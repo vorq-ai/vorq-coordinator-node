@@ -7,7 +7,7 @@
  * published payload, and hands every signature to the deployed contract, which
  * must accept it before a byte is written.
  *
- * This node declares **eleven** type tables across `orders.ts`, `api/routes/ops.ts`,
+ * This node declares **thirteen** type tables across `orders.ts`, `api/routes/ops.ts`,
  * `asks/push.ts`, `escrow/release.ts` and `api/routes/auth.ts`, and until this file
  * existed none of them was checked against anything. A member renamed, retyped or
  * reordered in any of them makes `verifyTypedData` recover a stranger — the request
@@ -33,7 +33,8 @@ import {
   type TypedDataDomain,
 } from "viem";
 
-import { EIP712_NAMES, orderTypedData } from "../src/orders.js";
+import { EIP712_NAMES, orderTypedData, syncCallTypedData, syncKeyTypedData } from "../src/orders.js";
+import { recoversTo, recoverStrict } from "../src/chain/owner-sig.js";
 import { OP_REGISTRY, OP_TYPES } from "../src/api/routes/ops.js";
 import { ASK_SNAPSHOT_TYPES, askDomain, askSnapshotTypedData } from "../src/asks/push.js";
 import { RELEASE_TYPES, releaseDomain } from "../src/escrow/release.js";
@@ -200,6 +201,41 @@ describe("orders.ts", () => {
     expect(vector("order-designated").extra!.task_cid).toBeTruthy();
     expect(built.types.Order.map((m) => m.name)).not.toContain("taskCid");
     expect(Object.keys(built.message)).not.toContain("taskCid");
+  });
+});
+
+describe("orders.ts — SyncCall", () => {
+  const callOf = () => {
+    const m = vector("sync-call").typed_data.message;
+    return { owner: m.owner as Address, provider: m.provider, cap: BigInt(m.cap), expiry: BigInt(m.expiry), nonce: m.nonce as Hex };
+  };
+
+  it("sync-call matches the vector", async () => {
+    await expectMatchesVector("sync-call", syncCallTypedData(VECTORS.chain_id, A.job_registry, callOf()));
+  });
+
+  it("is accepted by the hold door's check, which is the registry's plain ecrecover", async () => {
+    const c = vector("sync-call");
+    const digest = hashTypedData(syncCallTypedData(VECTORS.chain_id, A.job_registry, callOf()));
+    expect(await recoversTo(digest, c.signature, c.signer)).toBe(true);
+  });
+});
+
+describe("orders.ts — SyncKey", () => {
+  const grantOf = () => {
+    const m = vector("sync-key").typed_data.message;
+    return { owner: m.owner as Address, key: m.key as Address, expiry: BigInt(m.expiry) };
+  };
+
+  it("sync-key matches the vector", async () => {
+    await expectMatchesVector("sync-key", syncKeyTypedData(VECTORS.chain_id, A.job_registry, grantOf()));
+  });
+
+  it("is accepted by the hold door's check, which is the registry's plain ecrecover", async () => {
+    const c = vector("sync-key");
+    const digest = hashTypedData(syncKeyTypedData(VECTORS.chain_id, A.job_registry, grantOf()));
+    expect(await recoverStrict(digest, c.signature)).toBe(c.signer);
+    expect(await recoversTo(digest, c.signature, c.signer)).toBe(true);
   });
 });
 

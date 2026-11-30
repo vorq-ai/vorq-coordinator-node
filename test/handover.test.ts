@@ -1681,6 +1681,9 @@ describe("the peer knobs", () => {
     PIN_S3_SECRET: "s",
     PIN_S3_BUCKET: "b",
     SIWX_DOMAINS: "api.vorq.test",
+    PUBLIC_URL: "https://api.vorq.test",
+    SETTLER_KEY: `0x${"22".repeat(32)}`,
+    X402_FACILITATOR_URL: "https://facilitator.vorq.test",
     ESCROW_MODE: "mock",
     // Required of every escrow-holding node, not only the ones that pull: the
     // holder authenticates a pull by recovering to this key's own address.

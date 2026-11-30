@@ -4,6 +4,8 @@ import { describe, expect, it } from "vitest";
 import { MAX_BLOB_BYTES } from "../src/api/routes/files.js";
 import { createSiweMessage } from "viem/siwe";
 import { DEV_ONLY_NUMERIC, loadConfig } from "../src/config.js";
+import { assertSyncTiming } from "../src/keepers/sync-settle.js";
+import { stubChain, testConfig } from "./support/stub-chain.js";
 
 const ADDRESSES_FIXTURE = fileURLToPath(new URL("./fixtures/addresses.json", import.meta.url));
 
@@ -13,6 +15,9 @@ const core = {
   RELAYER_KEY: `0x${"11".repeat(32)}`,
   ADDRESSES_FILE: ADDRESSES_FIXTURE,
   SIWX_DOMAINS: "api.vorq.test",
+  PUBLIC_URL: "https://api.vorq.test",
+  SETTLER_KEY: `0x${"22".repeat(32)}`,
+  X402_FACILITATOR_URL: "https://facilitator.vorq.test",
 };
 
 /**
@@ -538,6 +543,73 @@ describe("ESCROW_MODE=static", () => {
  * every entry must be one viem's EIP-4361 builder can name, or nobody could ever
  * sign in to it.
  */
+describe("the sync tier", () => {
+  it("defaults the hold to 30 minutes and the settlement pass to every 3 hours, at most every 5 hours", () => {
+    expect(loadConfig(required).sync).toEqual({ holdSecs: 1800, settleIntervalSecs: 10_800 });
+    expect(loadConfig({ ...required, SYNC_SETTLE_INTERVAL_SECS: "18000" }).sync.settleIntervalSecs).toBe(18_000);
+    expect(() => loadConfig({ ...required, SYNC_SETTLE_INTERVAL_SECS: "18001" })).toThrow(/SYNC_SETTLE_INTERVAL_SECS/);
+  });
+
+  it("refuses to boot when a charge could outlast the lesser of the registry's exit delay and half its sync consent", async () => {
+    const at = (holdSecs: number, settleIntervalSecs: number, syncDelay: bigint, consent = 259_200n) =>
+      assertSyncTiming(
+        stubChain(testConfig(), { views: { syncDelay, WITHDRAW_DELAY: 86_400n, SYNC_CONSENT: consent } }).chain,
+        testConfig({ sync: { holdSecs, settleIntervalSecs } }),
+      );
+    // 3600 + 2 × 18 000 + 43 200 + 3600 = 86 400: exactly the exit delay.
+    expect(await at(3600, 18_000, 43_200n)).toEqual({ syncDelay: 43_200n, syncConsent: 259_200n });
+    await expect(at(3600, 18_000, 43_201n)).rejects.toThrow(/86401 s, past the lesser of its 86400 s exit delay/);
+    await expect(at(3601, 18_000, 43_200n)).rejects.toThrow(/SYNC_HOLD_SECS \(3601\)/);
+    // Half a consent shorter than the exit delay binds instead: the least a session call has left.
+    expect(await at(1800, 3600, 43_200n, 111_600n)).toEqual({ syncDelay: 43_200n, syncConsent: 111_600n });
+    await expect(at(1800, 3600, 43_200n, 111_598n)).rejects.toThrow(/55800 s, .* 55799 s, half its 111598 s sync consent/);
+  });
+
+  it("requires PUBLIC_URL as a bare http(s) origin", () => {
+    const { PUBLIC_URL: _, ...rest } = required;
+    expect(() => loadConfig(rest)).toThrow(/PUBLIC_URL is required/);
+    for (const value of ["https://api.vorq.co/", "https://api.vorq.co/v1", "api.vorq.co", "ftp://api.vorq.co"]) {
+      expect(() => loadConfig({ ...required, PUBLIC_URL: value })).toThrow(/PUBLIC_URL .* is not an http\(s\) origin/);
+    }
+    expect(loadConfig({ ...required, PUBLIC_URL: "https://api.vorq.co" }).publicUrl).toBe("https://api.vorq.co");
+  });
+
+  it("requires SETTLER_KEY by shape, without repeating it", () => {
+    const { SETTLER_KEY: _, ...rest } = required;
+    expect(() => loadConfig(rest)).toThrow(/SETTLER_KEY is required/);
+    expect(() => loadConfig({ ...required, SETTLER_KEY: "0x1234" })).toThrow(
+      /^SETTLER_KEY must be a 0x-prefixed 32-byte hex private key$/,
+    );
+  });
+});
+
+describe("the x402 top-up", () => {
+  it("defaults to the CDP facilitator, which needs the CDP key pair, and a 5 USD floor", () => {
+    const { X402_FACILITATOR_URL: _, ...rest } = required;
+    expect(() => loadConfig(rest)).toThrow(/CDP_API_KEY_ID and CDP_API_KEY_SECRET are required/);
+    const cfg = loadConfig({ ...rest, CDP_API_KEY_ID: "key-1", CDP_API_KEY_SECRET: "secret" });
+    expect(cfg.x402).toEqual({
+      facilitatorUrl: "https://api.cdp.coinbase.com/platform/v2/x402",
+      cdpApiKey: { id: "key-1", secret: "secret" },
+      minTopup: 5_000_000n,
+    });
+  });
+
+  it("takes another facilitator without credentials, and refuses half a key pair", () => {
+    expect(loadConfig(required).x402.cdpApiKey).toBeNull();
+    expect(() => loadConfig({ ...required, CDP_API_KEY_ID: "key-1" })).toThrow(/are a pair/);
+    expect(() => loadConfig({ ...required, X402_FACILITATOR_URL: "https://f.vorq.test/" })).toThrow(
+      /no trailing slash/,
+    );
+  });
+
+  it("reads X402_MIN_TOPUP_USD at the token's precision", () => {
+    expect(loadConfig({ ...required, X402_MIN_TOPUP_USD: "0.5" }).x402.minTopup).toBe(500_000n);
+    expect(() => loadConfig({ ...required, X402_MIN_TOPUP_USD: "0.0000001" })).toThrow(/X402_MIN_TOPUP_USD/);
+    expect(() => loadConfig({ ...required, X402_MIN_TOPUP_USD: "0" })).toThrow(/above 0/);
+  });
+});
+
 describe("SIWX_DOMAINS", () => {
   it("is required", () => {
     const { SIWX_DOMAINS: _, ...rest } = required;

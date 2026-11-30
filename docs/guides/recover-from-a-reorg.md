@@ -31,7 +31,7 @@ DROP TABLE IF EXISTS cursor, providers, models, allowlist, asks_chain,
 COMMIT;
 ```
 
-This is `dropDerived` in [`src/db/db.ts`](https://github.com/vorq-ai/vorq-coordinator-node/blob/main/src/db/db.ts): the rows it keeps are `PRUNED`, the tables it drops `DROPPABLE`. A kept row is an open order, or one its owner cancelled before any claim. Keep `pins`, `files`, `batches`, `batch_lines`, `provider_names` and `quotes_live` as well: they record uploads, batches, display names and unpublished ask snapshots, which the chain cannot give back. Never drop the whole schema.
+This is `dropDerived` in [`src/db/db.ts`](https://github.com/vorq-ai/vorq-coordinator-node/blob/main/src/db/db.ts): the rows it keeps are `PRUNED`, the tables it drops `DROPPABLE`. A kept row is an open order, or one its owner cancelled before any claim. Keep `pins`, `files`, `batches`, `batch_lines`, `provider_names`, `provider_endpoints`, `quotes_live` and `sync_holds` as well: they record uploads, batches, display names, sync endpoints, unpublished ask snapshots and the sync charges no batch has carried yet, which the chain cannot give back. Never drop the whole schema.
 
 ## 3. Start the node
 

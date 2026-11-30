@@ -13,6 +13,7 @@ export type ErrorType =
   | "chain_unreachable"
   | "relay_unavailable"
   | "pinner_unavailable"
+  | "facilitator_unavailable"
   | "not_found"
   | "invalid_request"
   | "authentication"
@@ -47,6 +48,10 @@ const RETRYABLE: Record<ErrorType, boolean> = {
   // caller's bytes are fine, the node's dependency is not, and `invalid_request`
   // would promise that the identical request can never succeed (R57, R70).
   pinner_unavailable: true,
+  // The x402 facilitator gave no verdict: unreachable, timed out, or answered
+  // without one. The node's dependency, so the identical request may succeed
+  // later; for a settle that may have landed, the retry is how it completes.
+  facilitator_unavailable: true,
   not_found: false,
   invalid_request: false,
   authentication: false,
@@ -83,6 +88,7 @@ const WIRE_TYPE: Record<ErrorType, string> = {
   chain_unreachable: "chain_unreachable",
   relay_unavailable: "relay_unavailable",
   pinner_unavailable: "pinner_unavailable",
+  facilitator_unavailable: "facilitator_unavailable",
   not_found: "not_found",
   invalid_request: "invalid_request_error",
   authentication: "authentication_error",

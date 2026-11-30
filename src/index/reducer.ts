@@ -1,5 +1,6 @@
 import { hexToBytes, type Hex, type Log } from "viem";
 import type { Db, Queryable } from "../db/db.js";
+import { batchHash, readBatch } from "../sync.js";
 import { decodeLog, jsonbFromBytes, textFromChainString, type ChainEvent } from "./decode.js";
 
 /**
@@ -20,7 +21,8 @@ import { decodeLog, jsonbFromBytes, textFromChainString, type ChainEvent } from 
  *     re-applying changes nothing.
  *
  * `pins` and `quotes_live` are not derived from the chain and are never touched
- * from here (R44).
+ * from here (R44). `sync_holds` is not derived either; `SyncSettled` only moves
+ * the state of rows this node wrote, and `SyncProposed` only reads them.
  */
 
 /** BYTEA parameter from a viem hex string. */
@@ -233,6 +235,37 @@ export async function applyEvent(
       // `withdraw` clears `exitAt`. No existence check: a replay of the range
       // deletes a row it already deleted.
       await db.query("DELETE FROM owner_exits WHERE owner = $1", [bytea(event.args.owner)]);
+      return;
+    }
+
+    case "SyncSettled": {
+      // The batch landed: its charges are out of the owners' balances, so its
+      // holds stop reserving. An absolute assignment, so a replay changes
+      // nothing; a seq this node never stamped matches no row.
+      await db.query("UPDATE sync_holds SET state = 2 WHERE batch_seq = $1 AND state = 1", [
+        event.args.seq,
+      ]);
+      return;
+    }
+
+    case "SyncProposed": {
+      // Writes nothing: the alarm for a stolen settler key. A batch this node
+      // did not build has `syncDelay` before it can settle, and only the
+      // curation's `setSettler` voids it. Seqs land in order, so a seq at or
+      // below a settled one is history, and a replay of its proposals stays
+      // quiet, also when every row of its own was written off.
+      const { seq, hash } = event.args;
+      const settled = await db.query("SELECT 1 FROM sync_holds WHERE batch_seq >= $1 AND state = 2 LIMIT 1", [seq]);
+      if (settled.rows.length > 0) return;
+      const batch = await readBatch(db, seq);
+      const expected = batch === null ? null : batchHash(batch);
+      if (expected === hash) return;
+      console.error(
+        `ALARM: sync batch ${seq} was proposed on chain with hash ${hash} at block ${blockNumber}, and this ` +
+          `node built ${expected === null ? "no batch for that seq" : `batch hash ${expected}`}: the settler key ` +
+          "is compromised. Replace the settler with setSettler from the curation Safe before the batch's " +
+          "syncDelay passes, then set SETTLER_KEY to the new key.",
+      );
       return;
     }
 

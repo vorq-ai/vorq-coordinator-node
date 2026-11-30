@@ -15,6 +15,13 @@ import { StaticKeyManager } from "./escrow/static-keys.js";
 import { startPayoutKeeper } from "./keepers/payouts.js";
 import { startReclaimKeeper } from "./keepers/reclaim.js";
 import { startRelayerBalanceWatch } from "./keepers/relayer-balance.js";
+import {
+  assertSyncTiming,
+  startSyncSettleKeeper,
+  type ForeignProposal,
+} from "./keepers/sync-settle.js";
+import { formatUsd } from "./money.js";
+import type { WriteOff } from "./sync.js";
 import { startWithdrawKeeper } from "./keepers/withdrawals.js";
 import type { KeyEpochStart } from "./escrow/release.js";
 import { startIndexer } from "./index/indexer.js";
@@ -58,6 +65,11 @@ async function main(): Promise<void> {
   // fronted the gas for the post. Boot-time, so the failure is a process that
   // will not start rather than a job that can never be claimed.
   await assertDomains(chain.publicClient, config.addresses);
+  // Every sync charge must settle before its payer's exit pays out and be
+  // proposed while its signature holds: refused at boot when the hold, two
+  // settlement intervals and the registry's syncDelay do not fit in the lesser
+  // of its exit delay and half its sync consent.
+  const { syncDelay, syncConsent } = await assertSyncTiming(chain, config);
 
   /**
    * The escrow's **key-lifecycle clock**, read once, here (P22).
@@ -369,6 +381,56 @@ async function main(): Promise<void> {
   void withdrawKeeper.tick().catch((error: unknown) => onWithdrawError(error, ""));
 
   /**
+   * The sync settlement keeper: every `SYNC_SETTLE_INTERVAL_SECS`, the sync
+   * tier's charges netted into batches, proposed from `SETTLER_KEY` and settled
+   * once `syncDelay` has passed. First pass at boot, so a batch a restart left
+   * unlanded is taken up at once; a pass that fails or leaves a batch in flight
+   * is retried with backoff.
+   */
+  const onSyncSettleError = (error: unknown) => app.log.error({ err: error }, "sync settle keeper pass failed");
+  // A wallet's charges not debited — its balance short at settle, or no
+  // unexpired signature left at propose (the keeper was down past its consent):
+  // loss the treasury, and past the batch's fees the providers that served it,
+  // bear. Error level, so it reaches Sentry; the chain's own
+  // `SyncDebited`/`SyncCredited` carry the amounts sent.
+  const usd = (atomic: bigint) => formatUsd(atomic, config.addresses.decimals);
+  const onSyncWriteOff = (writeOff: WriteOff) =>
+    app.log.error(
+      {
+        seq: writeOff.seq.toString(),
+        cause: writeOff.cause,
+        short: writeOff.short.map((entry) => ({
+          owner: `0x${entry.owner.toString("hex")}`,
+          owed: usd(entry.owed),
+          debited: usd(entry.debited),
+        })),
+        gap: usd(writeOff.gap),
+        feesAbsorbed: usd(writeOff.feesAbsorbed),
+        cuts: writeOff.cuts.map((entry) => ({ providerId: entry.providerId.toString(), cut: usd(entry.cut) })),
+      },
+      writeOff.cause === "short"
+        ? "sync settlement wrote off a short wallet's charges"
+        : "sync batch wrote off wallets with no unexpired signature: the keeper was down past their consent",
+    );
+  // The settler key proposed a batch this node did not build: the key is in
+  // someone else's hands. The keeper proposes over it, which restarts the wait;
+  // only `setSettler` voids what the key can still propose.
+  const onSyncForeign = (proposal: ForeignProposal) =>
+    app.log.error(
+      { seq: proposal.seq.toString(), hash: proposal.hash, expected: proposal.expected },
+      "a sync batch this node did not build was proposed under its own settler key: the settler key is " +
+        "compromised. Replace the settler with setSettler from the curation Safe before the batch's syncDelay " +
+        "passes, then set SETTLER_KEY to the new key",
+    );
+  const syncSettleKeeper = startSyncSettleKeeper(
+    { db, config, chain, syncDelay, syncConsent },
+    onSyncSettleError,
+    onSyncWriteOff,
+    onSyncForeign,
+  );
+  void syncSettleKeeper.tick();
+
+  /**
    * The relayer's gas balance, reported while it is low and before it is empty.
    * An empty one is reported from the error handler, on the send that hit it.
    * The first read runs at boot, so a node started on a low wallet says so at once.
@@ -401,6 +463,7 @@ async function main(): Promise<void> {
       reclaimKeeper.stop();
       payoutKeeper.stop();
       withdrawKeeper.stop();
+      syncSettleKeeper.stop();
       relayerBalance.stop();
       if (escrowSweep !== null) clearInterval(escrowSweep);
       if (escrowRotate !== null) clearInterval(escrowRotate);

@@ -68,6 +68,10 @@ const config = (corsOrigins: string[]): Config => ({
   jobRateLimit: 0,
   moneyRateLimit: 24,
   payoutIntervalMs: 86_400_000,
+  publicUrl: "https://api.vorq.test",
+  settlerKey: `0x${"22".repeat(32)}`,
+  sync: { holdSecs: 1800, settleIntervalSecs: 3600 },
+  x402: { facilitatorUrl: "http://127.0.0.1:1", cdpApiKey: null, minTopup: 5_000_000n },
   escrow: {
     mode: "off",
     releaseOrdinal: 1,
@@ -237,9 +241,10 @@ describe("CORS", () => {
       headers: { origin: ALLOWED, "access-control-request-method": "POST" },
     });
     // `sign-in-with-x` for the sign-in, `content-type` for both the JSON
-    // bodies and the multipart of POST /v1/files.
+    // bodies and the multipart of POST /v1/files, `payment-signature` for an
+    // x402 top-up.
     const allowed = String(res.headers["access-control-allow-headers"]).split(/\s*,\s*/);
-    expect(allowed).toEqual(["sign-in-with-x", "content-type"]);
+    expect(allowed).toEqual(["sign-in-with-x", "content-type", "payment-signature"]);
     expect(res.headers["access-control-allow-methods"]).toContain("POST");
     // Ten minutes, and asserted because it is otherwise invisible: a browser
     // silently re-preflighting every request is a latency regression no
@@ -524,6 +529,8 @@ describe("the exposed-header contract", () => {
       "x-vorq-page-truncated",
       "x-vorq-next-offset",
       "x-should-retry",
+      "payment-required",
+      "payment-response",
     ]);
   });
 
@@ -532,6 +539,8 @@ describe("the exposed-header contract", () => {
     // a moved file or a changed call style would otherwise turn the whole check
     // off without failing anything.
     expect(headersSetInSource()).toEqual([
+      "payment-required",
+      "payment-response",
       "x-request-id",
       "x-vorq-next-offset",
       "x-vorq-page-truncated",

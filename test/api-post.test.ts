@@ -254,6 +254,8 @@ interface Upload {
 }
 
 interface StoreOptions {
+  /** What the owner's sync calls reserve, atomic: the sum `syncReserved` reads. */
+  syncReserved?: bigint;
   /** Model ids the catalog knows, mapped to their `enabled` flag. */
   models?: Map<bigint, boolean>;
   /**
@@ -345,6 +347,8 @@ function stubDb(options: StoreOptions = {}): Db {
       const enabled = models.get(BigInt(params?.[0] as bigint | number));
       return { rows: enabled === undefined ? [] : [{ enabled }] };
     }
+    // The funds check's sum over the owner's sync calls.
+    if (text.includes("FROM sync_holds")) return { rows: [{ reserved: options.syncReserved ?? 0n }] };
     // The funds check's sum over the owner's open orders, ahead of the duplicate
     // check, which reads `jobs` by id.
     if (text.includes("FROM jobs") && text.includes("state = 0")) {
@@ -670,6 +674,16 @@ describe("POST /v1/jobs — the 402 quote", () => {
     expect(response.json().quote).toMatchObject({ balance: "0", deposit: "0.002212" });
   });
 
+  it("quotes the balance net of what the owner's sync calls reserve", async () => {
+    // Covered exactly by the balance, until a sync lock of 100 sits on it.
+    const { app } = harness({ syncReserved: 100n }, { tokenBalance: { [owner.address.toLowerCase()]: 212n } });
+    const t = terms();
+
+    const response = await post(app, wire(t, await signOrder(t)));
+
+    expect(response.json().quote).toMatchObject({ amount: "0.000212", balance: "0.000112", deposit: "0.0021" });
+  });
+
   it("quotes no deposit when the balance covers the order exactly", async () => {
     const { app } = harness({}, { tokenBalance: { [owner.address.toLowerCase()]: 212n } });
     const t = terms();
@@ -801,14 +815,16 @@ describe("POST /v1/jobs — the 402 quote", () => {
     // A store that answers the ranking, its cursor bump and the open-orders sum
     // and throws on every other query, and an `allowedSla` the stub has no answer
     // for: the quote path is arithmetic, the owner's `exitAt`, three cached config
-    // reads — `gasFee`, `feeBps` and `depositFee` — the owner's balance, and two bounded store
-    // reads, and this is what pins that bound.
+    // reads — `gasFee`, `feeBps` and `depositFee` — the owner's balance and
+    // the last landed sync batch, read at one block, and three bounded store reads, and
+    // this is what pins that bound.
     const stub = stubChain(config, { views: { gasFee: 0n, feeBps: 100, depositFee: DEPOSIT_FEE } });
     const app = buildApp({
       db: {
         query: (text: string) => {
           if (text.includes("FROM providers p")) return Promise.resolve({ rows: [] });
           if (text.includes("FROM jobs") && text.includes("state = 0")) return Promise.resolve({ rows: [] });
+          if (text.includes("FROM sync_holds")) return Promise.resolve({ rows: [] });
           return Promise.reject(new Error(`the quote path must not read the store: ${text}`));
         },
         tx: () => Promise.reject(new Error("no")),
@@ -825,7 +841,7 @@ describe("POST /v1/jobs — the 402 quote", () => {
     const response = await post(app, wire(t, await signOrder(t)));
 
     expect(response.statusCode).toBe(402);
-    expect(ethCalls(stub)).toHaveLength(5);
+    expect(ethCalls(stub)).toHaveLength(6);
   });
 });
 

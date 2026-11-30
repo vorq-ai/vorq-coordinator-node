@@ -20,7 +20,7 @@ An owner signature is at most 896 bytes. Provider signatures are exactly 65 byte
 
 | Domain `name` | `version` | `chainId` | `verifyingContract` | Types |
 | --- | --- | --- | --- | --- |
-| `VORQ Jobs` | `2` | deployment chain | `JobRegistry` | `Order`, `Cancel`, `Claim`, `Settle`, `Fail` |
+| `VORQ Jobs` | `2` | deployment chain | `JobRegistry` | `Order`, `Cancel`, `SyncCall`, `SyncKey`, `Claim`, `Settle`, `Fail` |
 | `VORQ Providers` | `2` | deployment chain | `ProviderRegistry` | `SetIdentity`, `RequestCapacity` |
 | `VORQ Asks` | `2` | deployment chain | `AskRegistry` | `AskSnapshot` |
 | payment token's `token_domain.name` | `token_domain.version` | deployment chain | payment token | `ReceiveWithAuthorization` |
@@ -45,6 +45,40 @@ Cancel(bytes32 jobId,uint64 issuedAt)
 ```
 
 Signed by the owner. Used by [`POST /v1/jobs/{id}/cancel`](./client-api.md#post-v1jobsidcancel), where the coordinator checks it against the held order's owner. `issuedAt` within ±600 seconds.
+
+### SyncCall
+
+```
+SyncCall(address owner,uint32 provider,uint128 cap,uint64 expiry,bytes32 nonce)
+```
+
+Signed once per sync call, by the owner's key or by a session key, and sent to the provider in the `PAYMENT-SIGNATURE` header ([the `vorq-balance` payment](#the-vorq-balance-payment)). `provider` is the serving provider's id, `cap` the most the call may cost in atomic units, fee included, `nonce` random and single use. `expiry` is signing time + `sync_consent_secs` for a direct call, the session's `expiry` for a session call. A 65-byte signature only: the registry checks the latest one per debited wallet at `proposeSync` with plain `ecrecover`, so a contract wallet cannot make sync calls.
+
+### SyncKey
+
+```
+SyncKey(address owner,address key,uint64 expiry)
+```
+
+Signed by the owner, once per browser session: it lets `key`, a throwaway key, sign the owner's `SyncCall`s that carry this `expiry`. The coordinator takes a session call with at least `sync_consent_secs / 2` left. 65 bytes, plain `ecrecover`, as `SyncCall`.
+
+### The vorq-balance payment
+
+`PAYMENT-SIGNATURE` for a sync call is standard base64 of UTF-8 JSON, an x402 v2 payment payload:
+
+```json
+{
+  "x402Version": 2,
+  "accepted": {
+    "scheme": "vorq-balance", "network": "eip155:<chain id>", "amount": "<cap, atomic>",
+    "asset": "<payment token>", "payTo": "<JobRegistry>", "maxTimeoutSeconds": 300,
+    "extra": { "name": "VORQ Jobs", "version": "2", "provider": 1, "consentSecs": 259200 }
+  },
+  "payload": { "owner": "0x…", "expiry": 1800259200, "nonce": "0x…", "signature": "0x…", "keySignature": "0x…" }
+}
+```
+
+It maps to `SyncCall` as `owner`, `expiry` and `nonce` from `payload`, `cap` = `accepted.amount`, `provider` = `accepted.extra.provider`. `signature` is the `SyncCall` signature; `keySignature`, present only for a session, is the owner's `SyncKey` naming the key that made `signature`, under the same `expiry`. `amount` is atomic because x402 defines it so. A `402` from the provider names the requirement (`accepted`) in `accepts`; [`POST /sync/holds`](./provider-api.md#post-syncholds) lists every check.
 
 ### Claim
 

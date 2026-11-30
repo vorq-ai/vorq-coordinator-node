@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 // every entry point does. The constant is still read rather than restated —
 // the default and the constant must be the same number (P20).
 import { ESCROW_SWEEP_INTERVAL_MS } from "./escrow/windows.js";
+import { parseUsd } from "./money.js";
 
 /** A process environment, or any plain map that looks like one. */
 export type Env = Record<string, string | undefined>;
@@ -298,7 +299,43 @@ export interface Config {
   moneyRateLimit: number;
   /** How often the payout keeper pays providers' earnings and the treasury's accruals. */
   payoutIntervalMs: number;
+  /**
+   * This node's public origin (`PUBLIC_URL`), `scheme://host[:port]` with no
+   * path: the base of the top-up URL a short sync hold names.
+   */
+  publicUrl: string;
+  /**
+   * Signs `JobRegistry.settleSync`, the sync tier's settlement: the key of the
+   * registry's curation-set `settler`. Secret: environment only, never logged.
+   */
+  settlerKey: string;
+  /** The sync tier: provider-requested holds on a wallet's balance, settled in delayed batches. */
+  sync: SyncConfig;
+  /** The x402 top-up door: `POST /v1/deposits/x402/{owner}`. */
+  x402: X402Config;
   addresses: Addresses;
+}
+
+/** The x402 top-up door's facilitator and floor. */
+export interface X402Config {
+  /** `X402_FACILITATOR_URL`: the facilitator's base URL; `/verify` and `/settle` are under it. */
+  facilitatorUrl: string;
+  /**
+   * `CDP_API_KEY_ID` and `CDP_API_KEY_SECRET`, as a pair, or `null`. Required
+   * when the facilitator is CDP's, which authenticates every request. Secret:
+   * environment only, never logged.
+   */
+  cdpApiKey: { id: string; secret: string } | null;
+  /** `X402_MIN_TOPUP_USD`, in atomic token units: the smallest top-up the door offers. */
+  minTopup: bigint;
+}
+
+/** The sync tier's two clocks, in seconds. */
+export interface SyncConfig {
+  /** How long a hold reserves its lock without a charge (`SYNC_HOLD_SECS`). */
+  holdSecs: number;
+  /** How often the settlement keeper proposes and settles batches (`SYNC_SETTLE_INTERVAL_SECS`). */
+  settleIntervalSecs: number;
 }
 
 /**
@@ -317,7 +354,12 @@ export interface MatchConfig {
 const DEFAULTS = {
   RPC_URL: "http://localhost:8545",
   PIN_S3_REGION: "us-east-1",
+  X402_FACILITATOR_URL: "https://api.cdp.coinbase.com/platform/v2/x402",
+  X402_MIN_TOPUP_USD: "5",
 } as const;
+
+/** The CDP facilitator's host: every request to it is authenticated with a CDP API key. */
+export const CDP_FACILITATOR_HOST = "api.cdp.coinbase.com";
 
 /**
  * The knobs that exist for development and CI and are refused anywhere else.
@@ -462,6 +504,20 @@ export const NUMERIC = {
   // nothing new; the ceiling is a week, past which providers wait longer than
   // anyone running one would accept.
   PAYOUT_INTERVAL_MS: { fallback: 86_400_000, min: 60_000, max: 604_800_000 },
+  // How long a sync hold reserves its lock without a charge. The floor is a
+  // minute, the shortest streamed call worth a hold; the ceiling is an hour,
+  // which the settlement interval's ceiling below assumes.
+  SYNC_HOLD_SECS: { fallback: 1800, min: 60, max: 3600 },
+  // How often the sync settlement keeper proposes the charges since its last
+  // pass and settles the batches whose `syncDelay` has passed. Every charge must
+  // land before the payer's exit pays out: a hold, a pass to propose it, the
+  // delay and a pass to settle it, plus an hour's margin, stay under the 24 h
+  // `WITHDRAW_DELAY` — checked against the registry at boot
+  // (`assertSyncTiming`). The ceiling is that bound with the longest hold and a
+  // 12 h delay: (86 400 − 3600 − 43 200 − 3600) / 2. The floor is a minute.
+  // The default is 3 h: a third of the settlement gas of an hourly pass, with
+  // 4.5 h of that bound left over for a pass that fails or a batch that is stuck.
+  SYNC_SETTLE_INTERVAL_SECS: { fallback: 10_800, min: 60, max: 18_000 },
   // Merged in rather than listed here, so `integer()` reaches every declared
   // variable through one table while the production surface above stays
   // readable as the production surface.
@@ -806,6 +862,80 @@ function loadCorsOrigins(env: Env): string[] {
   return origins;
 }
 
+/** `PUBLIC_URL`: required, and exactly an http(s) origin, the form `URL.origin` gives it. */
+function loadPublicUrl(env: Env): string {
+  const value = required(env, "PUBLIC_URL");
+  let origin: string | null = null;
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") origin = parsed.origin;
+  } catch {
+    // reported below
+  }
+  if (origin !== value) {
+    throw new Error(
+      `PUBLIC_URL "${value}" is not an http(s) origin: expected scheme://host[:port] with no path ` +
+        'and no trailing slash, such as "https://api.vorq.co".',
+    );
+  }
+  return value;
+}
+
+/**
+ * The top-up door's facilitator and floor. The URL is an http(s) base with no
+ * trailing slash. The CDP key is a pair or nothing, and the CDP facilitator
+ * refuses unauthenticated requests, so pointing at it without the pair is a
+ * refusal to start. The floor is a USD string at the token's precision.
+ */
+function loadX402(env: Env, decimals: number): X402Config {
+  const facilitatorUrl = read(env, "X402_FACILITATOR_URL") ?? DEFAULTS.X402_FACILITATOR_URL;
+  let host: string | null = null;
+  try {
+    const parsed = new URL(facilitatorUrl);
+    if ((parsed.protocol === "http:" || parsed.protocol === "https:") && !facilitatorUrl.endsWith("/")) {
+      host = parsed.host;
+    }
+  } catch {
+    // reported below
+  }
+  if (host === null) {
+    throw new Error(`X402_FACILITATOR_URL "${facilitatorUrl}" must be an http(s) URL with no trailing slash`);
+  }
+  const id = read(env, "CDP_API_KEY_ID");
+  const secret = read(env, "CDP_API_KEY_SECRET");
+  if ((id === undefined) !== (secret === undefined)) {
+    throw new Error("CDP_API_KEY_ID and CDP_API_KEY_SECRET are a pair: set both or neither");
+  }
+  if (id === undefined && host === CDP_FACILITATOR_HOST) {
+    throw new Error(
+      `CDP_API_KEY_ID and CDP_API_KEY_SECRET are required: the facilitator at ${CDP_FACILITATOR_HOST} ` +
+        "authenticates every verify and settle",
+    );
+  }
+  const minText = read(env, "X402_MIN_TOPUP_USD") ?? DEFAULTS.X402_MIN_TOPUP_USD;
+  let minTopup: bigint;
+  try {
+    minTopup = parseUsd(minText, decimals);
+  } catch (error) {
+    throw new Error(`X402_MIN_TOPUP_USD ${error instanceof Error ? error.message : String(error)}, got "${minText}"`);
+  }
+  if (minTopup === 0n) throw new Error("X402_MIN_TOPUP_USD must be above 0");
+  return {
+    facilitatorUrl,
+    cdpApiKey: id === undefined || secret === undefined ? null : { id, secret },
+    minTopup,
+  };
+}
+
+/** `SETTLER_KEY`: required, by shape. The value is never repeated in the message. */
+function loadSettlerKey(env: Env): string {
+  const key = required(env, "SETTLER_KEY");
+  if (!/^0x[0-9a-fA-F]{64}$/.test(key)) {
+    throw new Error("SETTLER_KEY must be a 0x-prefixed 32-byte hex private key");
+  }
+  return key;
+}
+
 /**
  * The authorities viem's `createSiweMessage` accepts as `domain` — a dotted
  * name, an IPv4 address or `localhost`, each with an optional port. Restated
@@ -983,6 +1113,7 @@ function loadAddresses(env: Env): Addresses {
  * name on anything missing or malformed. Called once at boot.
  */
 export function loadConfig(env: Env = process.env): Config {
+  const addresses = loadAddresses(env);
   return {
     rpcUrl: read(env, "RPC_URL") ?? DEFAULTS.RPC_URL,
     getLogsCap: integer(env, "GETLOGS_CAP"),
@@ -1008,6 +1139,13 @@ export function loadConfig(env: Env = process.env): Config {
     jobRateLimit: integer(env, "JOB_RATE_LIMIT"),
     moneyRateLimit: integer(env, "MONEY_RATE_LIMIT"),
     payoutIntervalMs: integer(env, "PAYOUT_INTERVAL_MS"),
-    addresses: loadAddresses(env),
+    publicUrl: loadPublicUrl(env),
+    settlerKey: loadSettlerKey(env),
+    sync: {
+      holdSecs: integer(env, "SYNC_HOLD_SECS"),
+      settleIntervalSecs: integer(env, "SYNC_SETTLE_INTERVAL_SECS"),
+    },
+    x402: loadX402(env, addresses.decimals),
+    addresses,
   };
 }

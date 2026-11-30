@@ -46,8 +46,24 @@ type Named<abi extends Abi, names extends ContractEventName<abi>> = Extract<
  *
  * `WithdrawRequested` and `Withdrawn` bracket an owner's exit: the keeper that
  * pays it out and the provider poll read the pending ones from the index.
+ *
+ * `SyncSettled` marks a sync batch's holds settled. `SyncProposed` projects
+ * nothing: it is checked against the batch this node built for its `seq`, the
+ * alarm for a settler key in someone else's hands. `SyncDebited` and
+ * `SyncCredited` are absent for `Deposited`'s reason: the index projects no
+ * balance and no earnings — both are read from the chain where they decide an
+ * answer — so there is nothing for them to move.
  */
-const JOB_EVENTS = ["Posted", "Claimed", "Settled", "Ended", "WithdrawRequested", "Withdrawn"] as const;
+const JOB_EVENTS = [
+  "Posted",
+  "Claimed",
+  "Settled",
+  "Ended",
+  "WithdrawRequested",
+  "Withdrawn",
+  "SyncSettled",
+  "SyncProposed",
+] as const;
 
 /** Every ProviderRegistry event is projected, `ModelEnabledChanged` included (R5). */
 const REGISTRY_EVENTS = [

@@ -99,6 +99,10 @@ function config(overrides: Partial<Config> = {}): Config {
     jobRateLimit: 0,
     moneyRateLimit: 24,
     payoutIntervalMs: 86_400_000,
+    publicUrl: "https://api.vorq.test",
+    settlerKey: `0x${"22".repeat(32)}`,
+    sync: { holdSecs: 1800, settleIntervalSecs: 3600 },
+    x402: { facilitatorUrl: "http://127.0.0.1:1", cdpApiKey: null, minTopup: 5_000_000n },
     addresses: ADDRESSES,
     ...overrides,
   };

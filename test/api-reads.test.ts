@@ -73,6 +73,10 @@ function config(overrides: Partial<Config> = {}): Config {
     jobRateLimit: 0,
     moneyRateLimit: 24,
     payoutIntervalMs: 86_400_000,
+    publicUrl: "https://api.vorq.test",
+    settlerKey: `0x${"22".repeat(32)}`,
+    sync: { holdSecs: 1800, settleIntervalSecs: 3600 },
+    x402: { facilitatorUrl: "http://127.0.0.1:1", cdpApiKey: null, minTopup: 5_000_000n },
     addresses: ADDRESSES,
     ...overrides,
   };
@@ -480,7 +484,7 @@ describe.skipIf(!TEST_DATABASE_URL)("read API", () => {
   beforeEach(async () => {
     for (const table of [
       "jobs", "providers", "models", "allowlist", "cursor", "asks_chain",
-      "provider_presence", "job_leases", "provider_names",
+      "provider_presence", "job_leases", "provider_names", "provider_endpoints",
     ]) {
       await db.query(`DELETE FROM ${table}`);
     }
@@ -1376,6 +1380,7 @@ describe.skipIf(!TEST_DATABASE_URL)("read API", () => {
           {
             provider_id: 4294967295,
             name: null,
+            endpoint: null,
             operator: hex(bytes(0xcc, 20)),
             box_key: hex(bytes(0xdd)),
             evidence: { raw: "0xdeadbeef" },
@@ -1404,6 +1409,22 @@ describe.skipIf(!TEST_DATABASE_URL)("read API", () => {
       ]);
       expect((await get("/evm/providers/1")).json().name).toBe("provider-a");
       expect((await get("/evm/providers/2")).json().name).toBeNull();
+    });
+
+    it("serves the sync endpoint the coordinator set, and null where it set none", async () => {
+      await seedProvider({ provider_id: 1 });
+      await seedProvider({ provider_id: 2 });
+      await db.query(
+        "INSERT INTO provider_endpoints (provider_id, url) VALUES (1, 'https://provider-a.vorq.co'), (9, 'https://z.vorq.co')",
+      );
+
+      const list = (await get("/evm/providers")).json() as { providers: { provider_id: number; endpoint: string | null }[] };
+      expect(list.providers.map(({ provider_id, endpoint }) => [provider_id, endpoint])).toEqual([
+        [1, "https://provider-a.vorq.co"],
+        [2, null],
+      ]);
+      expect((await get("/evm/providers/1")).json().endpoint).toBe("https://provider-a.vorq.co");
+      expect((await get("/evm/providers/2")).json().endpoint).toBeNull();
     });
 
     it("passes a jsonb number through as stored, without rounding it (R51)", async () => {

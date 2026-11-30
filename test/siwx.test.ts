@@ -4,7 +4,12 @@ import { describe, expect, it } from "vitest";
 import { hashMessage, serializeErc6492Signature, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { ApiError } from "../src/api/errors.js";
-import { decodeSignIn, signInMessage, verifySignIn, type SignInContext } from "../src/api/siwx.js";
+import {
+  decodeSignIn,
+  signInMessage,
+  verifySignIn,
+  type SignInContext,
+} from "../src/api/siwx.js";
 import { erc1271CallGas, ERC6492_GAS } from "../src/chain/owner-sig.js";
 import {
   bareRevert,
@@ -180,6 +185,32 @@ describe("SIGN-IN-WITH-X", () => {
       expect(block).toBe(`0x${FLOOR.toString(16)}`);
     });
 
+    it("asks a deployed wallet about the signature inside an ERC-6492 wrapper, as SigCheck does", async () => {
+      const signed = await payload();
+      const fields = { ...signed, address: WALLET };
+      const wrapped = serializeErc6492Signature({
+        address: "0x00000000000000000000000000000000000fac70",
+        data: "0xdeadbeef",
+        signature: signed.signature as Hex,
+      });
+      const seen: unknown[][] = [];
+      const stub = chainFor({
+        code: { [WALLET]: "0x6080" },
+        views: { isValidSignature: (args: readonly unknown[]) => (seen.push([...args]), "0x1626ba7e") },
+      });
+      expect(await verifySignIn(encodeSignIn({ ...fields, signature: wrapped }), context({ chain: stub.chain }))).toBe(
+        WALLET_SUM,
+      );
+      expect(seen).toEqual([[hashMessage(signInMessage(fields)), signed.signature]]);
+    });
+
+    it("refuses, 401, a signature that ends in the ERC-6492 magic and is not a wrapper", async () => {
+      const signed = await payload();
+      const malformed = `0x1234${"6492".repeat(16)}` as Hex;
+      const header = encodeSignIn({ ...signed, address: WALLET, signature: malformed });
+      await expectRefused(header, "signature", context({ chain: deployed(() => "0x1626ba7e").chain }));
+    });
+
     it("refuses a deployed wallet that answers anything but the magic, or reverts", async () => {
       const header = encodeSignIn({ ...(await payload()), address: WALLET });
       await expectRefused(header, "signature", context({ chain: deployed(() => "0xffffffff").chain }));
@@ -270,6 +301,7 @@ describe("siwx-v1.json", () => {
     address: string;
     key_order: string[];
     max_lifetime_seconds: number;
+    sync_statement: string;
     cases: Array<{
       name: string;
       payload: SignInPayload;

@@ -8,7 +8,8 @@ import { errors, HexOut, Int } from "../schemas/common.js";
  * `GET /evm/chain` — the chain context, and this file is now only that.
  *
  * It answers the four contract addresses, the payment token's decimals and
- * domain, the chain id, the gas price, the protocol's `fee_bps` and the **head**
+ * domain, the chain id, the gas price, the protocol's `fee_bps`, the sync
+ * consent lifetime and the **head**
  * this node indexes at: a cheap, honest read a client may want for its own
  * accounting.
  *
@@ -39,6 +40,9 @@ const ChainContext = Type.Object({
   head_block: Int(),
   block_time_ms: Type.Integer(),
   fee_bps: Type.Integer({ description: "Basis points charged on top of every settled charge." }),
+  sync_consent_secs: Type.Integer({
+    description: "How long a `SyncCall` signature's consent lasts: its `expiry` is signing time plus this.",
+  }),
 });
 
 export function relayRoutes(app: App, deps: RouteDeps): void {
@@ -56,7 +60,7 @@ export function relayRoutes(app: App, deps: RouteDeps): void {
       schema: {
         tags: ["chain"],
         summary: "Chain context",
-        description: "Contract addresses, the payment token, head block and `fee_bps`.",
+        description: "Contract addresses, the payment token, head block, `fee_bps` and `sync_consent_secs`.",
         response: { 200: ChainContext, ...errors(503) },
       },
     },
@@ -65,12 +69,13 @@ export function relayRoutes(app: App, deps: RouteDeps): void {
     const { addresses } = deps.config;
 
     // The head this node indexes at; see `headBlockOf`.
-    const [headBlock, feeBps] = await Promise.all([
+    const [headBlock, feeBps, syncConsent] = await Promise.all([
       headBlockOf(chain.publicClient),
       // The first request-path caller of a `chainParams` cell outside `post.ts`,
       // so it classifies the failure itself (R77): a `feeBps` that cannot be
       // read is an unreachable endpoint, never a verdict on this GET.
       viewRead("config_read", () => configOf(chain).feeBps()),
+      viewRead("config_read", () => configOf(chain).syncConsent()),
     ]);
 
     return {
@@ -90,6 +95,7 @@ export function relayRoutes(app: App, deps: RouteDeps): void {
       block_time_ms: deps.config.blockTimeMs,
       // basis points charged on top of every settled charge; what a UI shows as its fee line
       fee_bps: feeBps,
+      sync_consent_secs: Number(syncConsent),
     };
     },
   );

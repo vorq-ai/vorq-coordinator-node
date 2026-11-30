@@ -5,6 +5,8 @@ import {
   erc6492SignatureValidatorByteCode,
   hashTypedData,
   hexToBytes,
+  isErc6492Signature,
+  parseErc6492Signature,
   recoverAddress,
   type Hex,
   type TypedDataDefinition,
@@ -170,6 +172,40 @@ export async function erc6492Valid(chain: Chain, account: Address, hash: Hex, si
 }
 
 /**
+ * Whether `signature` is `signer`'s over `digest` as an EIP-3009 payment token
+ * takes it (`SignatureChecker`), and no stricter: a key's signature recovers to
+ * `signer`; an address with code answers its `isValidSignature`, called from
+ * the token with no gas bound, an ERC-6492 wrapper taken off first; an address
+ * without code is a wallet not yet deployed, asked through the deployless
+ * ERC-6492 validator. A revert or an EVM halt is `false`; a read that fails is
+ * a retryable `503`.
+ */
+export async function tokenSigValid(
+  chain: Chain,
+  token: Address,
+  signer: Address,
+  digest: Hex,
+  signature: Hex,
+): Promise<boolean> {
+  const recovered = await recoverAddress({ hash: digest, signature }).catch(() => null);
+  if (recovered !== null && recovered.toLowerCase() === signer.toLowerCase()) return true;
+  if (await hasCodeAtFloor(chain, signer)) {
+    const inner = isErc6492Signature(signature) ? parseErc6492Signature(signature).signature : signature;
+    const data = encodeFunctionData({ abi: erc1271Abi, functionName: "isValidSignature", args: [digest, inner] });
+    const returned = await judgedCall(chain, "payment_signature_read", { account: token, to: signer, data });
+    return returned !== null && returned.length >= MAGIC_WORD.length && returned.slice(0, MAGIC_WORD.length).toLowerCase() === MAGIC_WORD;
+  }
+  if (!isErc6492Signature(signature)) return false;
+  const data = encodeDeployData({
+    abi: erc6492SignatureValidatorAbi,
+    bytecode: erc6492SignatureValidatorByteCode,
+    args: [signer, digest, signature],
+  });
+  const returned = await judgedCall(chain, "payment_signature_read", { data });
+  return returned !== null && returned !== "0x" && BigInt(returned) === 1n;
+}
+
+/**
  * One `eth_call` at the node's floor that decides a signature: its return data,
  * or `null` when the endpoint answered with a revert or an EVM halt — the chain's
  * refusal. Any other failure is the node's, a retryable `503` naming `code`.
@@ -177,7 +213,7 @@ export async function erc6492Valid(chain: Chain, account: Address, hash: Hex, si
 function judgedCall(
   chain: Chain,
   code: string,
-  request: { account?: Address; to?: Address; data: Hex; gas: bigint },
+  request: { account?: Address; to?: Address; data: Hex; gas?: bigint },
 ): Promise<Hex | null> {
   return viewRead(code, () =>
     atFloor(chain, async (at) => {
@@ -207,16 +243,29 @@ export function walletNotDeployed(owner: Address): ApiError {
   );
 }
 
-/** `ecrecover(digest, v, r, s) == owner`, with the precompile's rule that `v` is 27 or 28. */
-async function recoversTo(digest: Hex, signature: Hex, owner: Address): Promise<boolean> {
+/**
+ * `JobRegistry._recover(digest, sig)`: exactly 65 bytes, `v` 27 or 28 as the
+ * precompile takes it, and no code read — what `proposeSync` checks a sync
+ * proof with. `null` where the precompile answers the zero address.
+ */
+export async function recoverStrict(digest: Hex, signature: Hex): Promise<Address | null> {
+  if (!/^0x[0-9a-fA-F]{130}$/.test(signature)) return null;
   const v = Number.parseInt(signature.slice(130, 132), 16);
-  if (v !== 27 && v !== 28) return false;
+  if (v !== 27 && v !== 28) return null;
   try {
-    return (await recoverAddress({ hash: digest, signature })).toLowerCase() === owner.toLowerCase();
+    const signer = await recoverAddress({ hash: digest, signature });
+    return BigInt(signer) === 0n ? null : (signer as Address);
   } catch {
     // r or s out of range: the precompile answers the zero address.
-    return false;
+    return null;
   }
+}
+
+/** {@link recoverStrict} yields `owner`, a nonzero address: the hold door takes no signature a batch would revert on. */
+export async function recoversTo(digest: Hex, signature: Hex, owner: Address): Promise<boolean> {
+  if (BigInt(owner) === 0n) return false;
+  const signer = await recoverStrict(digest, signature);
+  return signer !== null && signer.toLowerCase() === owner.toLowerCase();
 }
 
 /** An owner-signed artifact: `Order` or `Cancel` under the JobRegistry's domain. */

@@ -564,6 +564,9 @@ const required = {
   PIN_S3_SECRET: "secret-value",
   PIN_S3_BUCKET: "vorq-pins",
   SIWX_DOMAINS: "api.vorq.test",
+  PUBLIC_URL: "https://api.vorq.test",
+  SETTLER_KEY: `0x${"22".repeat(32)}`,
+  X402_FACILITATOR_URL: "https://facilitator.vorq.test",
 };
 
 describe("escrow configuration", () => {

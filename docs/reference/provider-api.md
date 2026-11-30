@@ -15,7 +15,7 @@ The deployment parameters a client or provider needs to sign.
 
 **Auth:** public · **Index-backed:** no (reads the chain)
 
-`contracts.usdc` is the payment token, and `token_domain` its EIP-712 `name` and `version` for signing a deposit. `block_time_ms` is the node's poll interval. `fee_bps` is the protocol fee.
+`contracts.usdc` is the payment token, and `token_domain` its EIP-712 `name` and `version` for signing a deposit. `block_time_ms` is the node's poll interval. `fee_bps` is the protocol fee. `sync_consent_secs` is `JobRegistry.SYNC_CONSENT` (259200, 72 hours): a direct sync call's `expiry` is signing time plus this, and a session's lasts this long.
 
 **Errors:** `503 chain_unreachable` or `relay_unavailable` (`config_read`).
 
@@ -171,6 +171,117 @@ Published asks of listed providers.
 - `rate_in`, `rate_out` are the on-chain ask.
 - `rate_in_cached` is the provider's listed rate for cached input, at most `rate_in`; equal to `rate_in` when it lists no discount. Settle signs the rate charged.
 
+## Sync holds
+
+A sync call is served by the provider's own endpoint and spends the caller's prepaid balance with nothing on chain per call. The provider locks the call's ceiling here before the first byte, and charges the metered usage when the call ends. Charges reach the chain in the settlement keeper's batches, each proposed and executed `syncDelay` later (see [Settlement](#settlement)).
+
+Both doors are gated by the provider daemon's own sign-in, like the job poll: the signed-in address must operate a registered provider (`403 not_registered` otherwise).
+
+### POST /sync/holds
+
+Lock a sync call's ceiling out of the caller's available balance.
+
+**Auth:** sign-in (a provider operator) · **Index-backed:** no
+
+**Request**
+
+```json
+{ "payment": "<the caller's PAYMENT-SIGNATURE header, verbatim>", "model_id": 3, "units_in": 41000, "units_out": 4096 }
+```
+
+- `payment` is absent when the caller sent no `PAYMENT-SIGNATURE`: the answer is then `402 payment_required` with the requirement.
+- The lock is priced from the provider's sync ask (`sla` `0`) for `model_id`: `cap = max(1, ceil((rate_in × units_in + rate_out × units_out) / 1M))`, and `lock = cap + floor(cap × fee_bps / 10000)`. No gas fee.
+
+**The payment**
+
+`payment` is standard base64 of UTF-8 JSON: an x402 v2 payment payload under the scheme `vorq-balance` ([signed messages](./signed-messages.md#the-vorq-balance-payment)).
+
+```json
+{
+  "x402Version": 2,
+  "accepted": {
+    "scheme": "vorq-balance", "network": "eip155:8453", "amount": "6060",
+    "asset": "<payment token>", "payTo": "<JobRegistry>", "maxTimeoutSeconds": 300,
+    "extra": { "name": "VORQ Jobs", "version": "2", "provider": 1, "consentSecs": 259200 }
+  },
+  "payload": { "owner": "0x…", "expiry": 1800259200, "nonce": "0x…", "signature": "0x…", "keySignature": "0x…" }
+}
+```
+
+- `resource` and `extensions` may be present and are ignored; any other top-level key is refused.
+- `accepted.scheme`, `network`, `asset`, `payTo` and `extra.provider` must be this coordinator's, for your registry id. `amount` is atomic, as x402 defines it: the most the call may cost, fee included, at least the lock. Other members of `accepted` are not checked.
+- `payload` carries the `SyncCall` (`cap` is `accepted.amount`, `provider` is `accepted.extra.provider`) and its 65-byte key signature (`v` 27 or 28). No other keys.
+  - **Direct call** (no `keySignature`): the signature recovers to `owner`, and `expiry` is signing time + `consentSecs`, within 5 minutes short and 1 minute past `now + consentSecs`.
+  - **Session call**: `keySignature` is the wallet's `SyncKey` for the key that signed the call, under the call's `expiry`; at least `consentSecs / 2` must be left, and at most `consentSecs` plus 1 minute.
+- `nonce` is accepted once per wallet: one payment pays for one call.
+- A contract wallet cannot make sync calls: its signature does not recover.
+- The call draws on the wallet's whole available balance. The coordinator keeps the signatures for its batch.
+
+**Response `201`**
+
+```json
+{ "id": "6f1c…", "owner": "0x…", "lock": "0.00606", "expires_at": 1786001800 }
+```
+
+The hold reserves `lock` until it is charged or until `expires_at` (`SYNC_HOLD_SECS` after the lock).
+
+Every `402` adds `accepts`, a list of the one requirement this call pays (`accepted` above, `amount` the lock), to the error envelope. Pass the body on, with the x402 envelope in `PAYMENT-REQUIRED`.
+
+**Errors**
+
+| Status | `code` | Cause |
+| --- | --- | --- |
+| `400` | `no_sync_ask` | The provider publishes no ask with `sla` `0` for `model_id`, or has no listed `endpoint`. `param` is `model_id`. |
+| `400` | `cap_overflow` | The ceilings price past a uint128. `param` is `units_out`. |
+| `401` | `invalid_sign_in` | No valid sign-in from the daemon. |
+| `402` | `payment_required` | No `payment`. |
+| `402` | `invalid_payment` | The payment is malformed, for another requirement, below the lock, outside its expiry window, already used, or not signed by the wallet's key. The message says what failed. `param` is `payment`. |
+| `402` | `insufficient_funds` | The wallet's available balance is under the lock. The body adds `owner`, `available`, `lock` and `topup_url` (`<PUBLIC_URL>/v1/deposits/x402/<owner>`). |
+| `403` | `not_registered` | The signed-in address operates no provider. |
+| `409` | `owner_exiting` | The caller requested its withdrawal; its holds already locked still charge. |
+| `429`, `503` | | See [Errors](./errors.md). |
+
+### POST /sync/holds/{id}/charge
+
+Charge a hold with the call's metered usage.
+
+**Auth:** sign-in (the hold's provider) · **Index-backed:** no
+
+**Request**
+
+```json
+{ "prompt_tok": 812, "cached_tok": 512, "completion_tok": 230, "rate_in_cached": "0.075" }
+```
+
+`rate_in_cached` is the provider's cached-input rate, USD per 1M; `null` prices cached input at `rate_in`. The counts are clamped to the hold — `prompt_tok` to `units_in`, `cached_tok` to `prompt_tok`, `completion_tok` to `units_out` — and `rate_in_cached` to `rate_in`, then priced as settlement prices a job: `charge = min(cap, max(1, ceil((rate_in × (prompt − cached) + rate_in_cached × cached + rate_out × completion) / 1M)))`, `fee = floor(charge × fee_bps / 10000)`. All-zero counts charge `0`.
+
+**Response `200`**
+
+```json
+{ "id": "6f1c…", "charge": "0.0018", "fee": "0.000018", "released": "0.004242" }
+```
+
+`charge + fee` stays reserved until its batch lands; `released` is free at once. A repeat on a charged hold answers `200` with the stored figures.
+
+**Errors**
+
+| Status | `code` | Cause |
+| --- | --- | --- |
+| `400` | `null` | A malformed field, or `cached_tok` above `prompt_tok`. |
+| `404` | `null` | Unknown id, or another provider's hold. |
+| `409` | `hold_expired` | Not charged within `SYNC_HOLD_SECS`; the lock is released. |
+| `401`, `403`, `503` | | As for `POST /sync/holds`. |
+
+### Settlement
+
+Every `SYNC_SETTLE_INTERVAL_SECS` the coordinator nets the charged holds since its last pass, one debit per owner and one credit per provider, and proposes them from the `settler` key with `JobRegistry.proposeSync(seq, debits, credits, proofs)`. Each debit is `Σ (charge + fee)`, each credit `Σ charge`, and the difference is the protocol fee. Each debit carries the owner's latest stored `SyncCall` signature as its proof, with the `SyncKey` signature when a session key signed it; the registry checks it is unexpired and recovers to the owner. Nothing moves at the proposal. Once it is the registry's `syncDelay` old (12 hours) and every batch before it has landed, the next pass executes it with `settleSync(seq, debits, credits, cuts)`. A batch carries at most 200 owners; a larger pass goes out as several batches. Your credit joins `earned` about 12 to 18 hours after the call and is paid out by the payout keeper.
+
+The delay is the protection against a stolen settler key: a batch the coordinator did not build is logged at error level as soon as it is proposed, and every `setSettler` call voids every batch still pending, even one that sets the same address again (`settlerEpoch`). The coordinator then proposes its own batches again under the new key, with the latest stored proofs.
+
+A wallet whose every signature has expired by the time its batch is proposed (the keeper was down for most of the consent) cannot be debited. Its calls are written off (`written_off` in [`GET /v1/sync/calls`](./client-api.md)) and logged at error level. Its charges come out of the batch's protocol fees first; only what the fees do not cover is cut from the credits of the providers that served it, in proportion.
+
+A short wallet does not hold the batch up: its withdrawal paid out before its charges settled, or its balance was claimed by a job directly on chain. `settleSync` takes what the balance holds. The gap comes out of the batch's protocol fees. Only a gap larger than the fees is cut from provider credits, and then only from the providers that served the short wallets, in proportion to what each was owed from them (largest-remainder rounding, so the cuts sum to the gap exactly); when a write-off has already spent the fees, what those providers cannot bear comes out of every credit in proportion. Every other debit and credit settles in full. The coordinator logs each write-off at error level, except one whose settle was still unconfirmed when it restarted; the chain's `SyncDebited` logs record every debit.
+
 ## Providers and catalog
 
 ### GET /evm/providers
@@ -180,6 +291,7 @@ Registered providers, by id. `operator=0x…` keeps only the provider that addre
 **Auth:** public · **Index-backed:** yes · **Paged:** yes
 
 - `name` is the display name this coordinator gives the provider; `null` when it gives none. It is not on chain.
+- `endpoint` is the provider's sync endpoint, a base URL with no path and no trailing slash, such as `https://provider-a.vorq.co`; `null` when it has none. The OpenAI base URL is `<endpoint>/v1`, and a caller signs in there for `domain` = the endpoint's host and `uri` = the endpoint. Set by this coordinator's operator; not on chain.
 - `box_key` is the X25519 key designated orders are sealed to; `null` until set.
 - `evidence` is the identity evidence published with `set_identity`, or `null`.
 - `reputation` is `100`–`1000`.

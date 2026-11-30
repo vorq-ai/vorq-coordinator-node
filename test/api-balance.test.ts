@@ -62,6 +62,8 @@ function stubDb(held: number): Db {
           : [],
       };
     }
+    // The sync calls' reservation: none in this suite.
+    if (text.includes("FROM sync_holds")) return { rows: [] };
     throw new Error(`stubDb: unexpected query ${text}`);
   }) as unknown as Db["query"];
   return {

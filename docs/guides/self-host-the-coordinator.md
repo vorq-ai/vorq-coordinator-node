@@ -10,6 +10,8 @@ description: Run your own coordinator against a VORQ deployment, with Postgres, 
 - A JSON-RPC endpoint for the chain the VORQ contracts are deployed on.
 - An S3-compatible object store that pins each object to IPFS and returns its CID, either as a `CID` element in the `CompleteMultipartUpload` response or as an `x-amz-meta-cid` response header. A plain S3 bucket does not mint CIDs, and every upload through it fails.
 - A relayer account (`RELAYER_KEY`) funded with ETH. It pays the gas for every relayed transaction and earns the gas and deposit fees of what it lands.
+- The settler account (`SETTLER_KEY`): the address the `JobRegistry` curation set as `settler`, funded with ETH. It proposes and settles the sync batches and nothing else.
+- A CDP API key (`CDP_API_KEY_ID`, `CDP_API_KEY_SECRET`) for the x402 facilitator that settles top-ups, or `X402_FACILITATOR_URL` pointing at another facilitator.
 - The deployment's address book (see [Configuration](../reference/configuration.md#address-book)).
 
 ## 1. Get the code and a database
@@ -28,7 +30,10 @@ ADDRESSES_FILE=./addresses.json \
 DATABASE_URL=postgres://vorq:vorq@localhost:5433/vorq \
 RPC_URL=https://rpc.example.com \
 RELAYER_KEY=0x… \
+SETTLER_KEY=0x… \
 SIWX_DOMAINS=api.example.com \
+PUBLIC_URL=https://api.example.com \
+CDP_API_KEY_ID=… CDP_API_KEY_SECRET=… \
 PIN_S3_ENDPOINT=https://s3.example.com PIN_S3_KEY=… PIN_S3_SECRET=… PIN_S3_BUCKET=vorq \
 npm start
 ```
@@ -41,7 +46,8 @@ The server listens on port `8402`. Every variable is listed in [Configuration](.
 docker build -t vorq-coordinator .
 docker run -p 8402:8402 \
   -e ADDRESSES_JSON="$(cat addresses.json)" \
-  -e DATABASE_URL=… -e RPC_URL=… -e RELAYER_KEY=… -e SIWX_DOMAINS=… \
+  -e DATABASE_URL=… -e RPC_URL=… -e RELAYER_KEY=… -e SETTLER_KEY=… -e SIWX_DOMAINS=… -e PUBLIC_URL=… \
+  -e CDP_API_KEY_ID=… -e CDP_API_KEY_SECRET=… \
   -e PIN_S3_ENDPOINT=… -e PIN_S3_KEY=… -e PIN_S3_SECRET=… -e PIN_S3_BUCKET=… \
   vorq-coordinator
 ```
@@ -82,6 +88,9 @@ Unset, the node sends no CORS headers.
 - **Reclaims.** The node calls `reclaim` once a minute for claimed jobs past their SLA, so clients are refunded even when nobody else acts.
 - **Payouts.** Every `PAYOUT_INTERVAL_MS` (daily by default) the node relays `payProvider` for each provider with earnings, paid to its current operator key, then `payRelayer` for its own relayer account, and then `payTreasury`. The relayer pays the gas of each payout.
 - **Fee earnings.** Your relayer earns the `gas_fee` of every job whose claim it landed, on every exit (settle, fail or reclaim, whoever relays the exit), and the `deposit_fee` of every deposit it landed. The protocol fee goes to the treasury. `relayerEarned(<relayer>)` on the `JobRegistry` reads what is owed. `payRelayer` pays it to the relayer account itself, so sweep the payment token from that account to wherever you keep it.
+- **Sync settlement.** Every `SYNC_SETTLE_INTERVAL_SECS` (every 3 hours by default) the node nets the charged sync calls into batches, proposes each from the settler account with `proposeSync`, and executes it with `settleSync` once the registry's `syncDelay` has passed. The settler pays their gas; fund it with ETH. Nothing else is sent for sync: a wallet's first call needs no transaction. Every call is signed and its batch carries the wallet's latest signature, which a browser session's call holds for at least half of `SYNC_CONSENT` (72 hours), so the node refuses to start when `SYNC_HOLD_SECS + 2 × SYNC_SETTLE_INTERVAL_SECS + syncDelay + 1 hour` exceeds the lesser of the 24-hour exit delay and 36 hours. The database is the ledger of every charge, and holds the signatures its batches carry, until its batch lands, so back it up. A wallet whose balance is below its debit is settled for what the balance holds, and the shortfall is written off against the batch's fees (then against the providers that served it); each write-off is logged at error level with the batch's `seq`, the wallet, what it owed and what it paid, except one whose settle was still unconfirmed when the node restarted: the chain's `SyncDebited` logs are its record. A wallet whose every signature expired before its batch was proposed cannot be debited: its calls are written off the same way and logged at error level.
+- **A stolen settler key.** The node logs an error when a batch it did not build is proposed (`ALARM: sync batch … the settler key is compromised`). Replace the settler with `setSettler` from the curation Safe before that batch's `syncDelay` passes, then restart the node with the new `SETTLER_KEY`: every pending batch is void and the node proposes its own again, with the latest stored signatures. The deadline is `syncDelay` (12 hours) from the forged proposal: after it, that batch can settle.
+- **Provider endpoints.** A provider's sync endpoint is set by hand, as its display name is, and no route writes it: `INSERT INTO provider_endpoints (provider_id, url) VALUES (42, 'https://example.vorq.co') ON CONFLICT (provider_id) DO UPDATE SET url = EXCLUDED.url;`. The URL is a bare origin: no path, no trailing slash. Until it is set the provider's sync holds are refused `no_sync_ask`.
 - **Reorgs.** If `/readyz` reports `reason: "reorg"`, rebuild the index: see [Recover from a reorg](./recover-from-a-reorg.md).
 - **Open bids.** To accept open-bid orders, run the escrow: see [Run the escrow](./run-the-escrow.md).
 - **Error reporting.** Set `SENTRY_DSN` to report errors. The Docker image preloads the reporter; with `npm start` it is preloaded too.

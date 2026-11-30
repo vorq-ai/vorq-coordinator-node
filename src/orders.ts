@@ -145,8 +145,11 @@ export const EIP712_NAMES = {
   ask: "VORQ Asks",
 } as const;
 
+/** The domain version all three registries sign under. */
+export const EIP712_VERSION = "2";
+
 const vorqDomain = (chainId: number, verifyingContract: Address) =>
-  ({ name: EIP712_NAMES.job, version: "2", chainId, verifyingContract }) as const;
+  ({ name: EIP712_NAMES.job, version: EIP712_VERSION, chainId, verifyingContract }) as const;
 
 /**
  * `Cancel(bytes32 jobId,uint64 issuedAt)` — `JobRegistry.CANCEL_TYPEHASH`.
@@ -167,6 +170,69 @@ export function cancelTypedData(chainId: number, jobRegistry: Address, jobId: He
     primaryType: "Cancel",
     message: { jobId, issuedAt },
   } as const;
+}
+
+/** A caller's consent to one sync call. `cap` is atomic; `expiry` is unix seconds. */
+export interface SyncCall {
+  owner: Address;
+  provider: number;
+  cap: bigint;
+  expiry: bigint;
+  nonce: Hex;
+}
+
+/**
+ * `SyncCall(address owner,uint32 provider,uint128 cap,uint64 expiry,bytes32 nonce)` —
+ * `JobRegistry.SYNC_TYPEHASH`, member for member. The hold door checks it, and
+ * `proposeSync` checks the latest one per debited owner again.
+ */
+export function syncCallTypedData(chainId: number, jobRegistry: Address, call: SyncCall) {
+  return {
+    domain: vorqDomain(chainId, jobRegistry),
+    types: {
+      SyncCall: [
+        { name: "owner", type: "address" },
+        { name: "provider", type: "uint32" },
+        { name: "cap", type: "uint128" },
+        { name: "expiry", type: "uint64" },
+        { name: "nonce", type: "bytes32" },
+      ],
+    },
+    primaryType: "SyncCall" as const,
+    message: {
+      owner: call.owner,
+      provider: call.provider,
+      cap: call.cap,
+      expiry: call.expiry,
+      nonce: call.nonce,
+    },
+  };
+}
+
+/** A wallet's grant to a session key: calls the key signs for `owner` with this `expiry`. */
+export interface SyncKey {
+  owner: Address;
+  key: Address;
+  expiry: bigint;
+}
+
+/**
+ * `SyncKey(address owner,address key,uint64 expiry)` — `JobRegistry.SYNC_KEY_TYPEHASH`.
+ * A session's `SyncCall` is signed by `key` and carries this `expiry`.
+ */
+export function syncKeyTypedData(chainId: number, jobRegistry: Address, grant: SyncKey) {
+  return {
+    domain: vorqDomain(chainId, jobRegistry),
+    types: {
+      SyncKey: [
+        { name: "owner", type: "address" },
+        { name: "key", type: "address" },
+        { name: "expiry", type: "uint64" },
+      ],
+    },
+    primaryType: "SyncKey" as const,
+    message: { owner: grant.owner, key: grant.key, expiry: grant.expiry },
+  };
 }
 
 /**

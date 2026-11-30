@@ -18,7 +18,7 @@ Clients post signed, sealed orders; providers poll, claim and settle them with s
 
 ## Quick start
 
-Requires Node.js 22+, PostgreSQL 16+, an RPC endpoint, an S3-compatible object store that pins to IPFS and returns each object's CID, a relayer key funded with ETH, and the deployment's `addresses.json`.
+Requires Node.js 22+, PostgreSQL 16+, an RPC endpoint, an S3-compatible object store that pins to IPFS and returns each object's CID, a relayer key funded with ETH, the `JobRegistry` settler key, and the deployment's `addresses.json`.
 
 ```sh
 npm install
@@ -28,7 +28,10 @@ ADDRESSES_FILE=./addresses.json \
 DATABASE_URL=postgres://vorq:vorq@localhost:5433/vorq \
 RPC_URL=https://rpc.example.com \
 RELAYER_KEY=0x… \
+SETTLER_KEY=0x… \
 SIWX_DOMAINS=api.example.com \
+PUBLIC_URL=https://api.example.com \
+CDP_API_KEY_ID=… CDP_API_KEY_SECRET=… \
 PIN_S3_ENDPOINT=… PIN_S3_KEY=… PIN_S3_SECRET=… PIN_S3_BUCKET=… \
 npm start
 ```

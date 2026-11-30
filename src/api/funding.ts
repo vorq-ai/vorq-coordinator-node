@@ -4,6 +4,7 @@ import type { Address } from "../config.js";
 import type { Queryable } from "../db/db.js";
 import { HELD } from "../match/held.js";
 import { lockOf } from "../orders.js";
+import { syncReserved } from "../sync.js";
 import { viewRead } from "./chain-failure.js";
 import { ApiError } from "./errors.js";
 import { subjectQueue } from "./queue.js";
@@ -21,7 +22,7 @@ import { subjectQueue } from "./queue.js";
 
 /**
  * One queue per owner for every funds decision and the write it justifies —
- * a post's hold, a batch line's hold, a deposit's relay.
+ * a post's hold, a batch line's hold, a deposit's relay, a sync call's lock.
  *
  * Each of those reads `available` and then writes against it. Two of them on
  * one owner, interleaved, both read the same `available` and both write, which
@@ -39,21 +40,40 @@ export function underOwnerFunds<T>(owner: Address, fn: () => Promise<T>): Promis
 
 /**
  * The owner's prepaid balance — `JobRegistry.balanceOf`, which is already net of
- * every claimed job's lock — pinned to the node's floor like every read that
- * decides an answer (`atFloor`), so a deposit this node just relayed is seen. A
- * failed read is the node's, never a verdict on the request (`viewRead`).
+ * every claimed job's lock and every landed sync batch's debit — and
+ * `JobRegistry.syncSeq`, the last sync batch landed, **read at one block**.
+ * Pinned to the node's floor like every read that decides an answer
+ * (`atFloor`), so a deposit this node just relayed is seen. A failed read is the
+ * node's, never a verdict on the request (`viewRead`).
+ *
+ * One block for both, because the sync reservation counts a charge until its
+ * batch lands: a balance read after the landing beside a seq read before it
+ * would count that batch's charges twice.
  */
-export function balanceOf(chain: Chain, jobRegistry: Address, owner: Address): Promise<bigint> {
+export function ledgerOf(
+  chain: Chain,
+  jobRegistry: Address,
+  owner: Address,
+): Promise<{ balance: bigint; landedSeq: bigint }> {
   return viewRead("balance_read", () =>
-    atFloor(chain, (pin) =>
-      chain.publicClient.readContract({
-        address: jobRegistry,
-        abi: jobRegistryAbi,
-        functionName: "balanceOf",
-        args: [owner],
-        ...pin,
-      }),
-    ),
+    atFloor(chain, async (pin) => {
+      const [balance, landedSeq] = await Promise.all([
+        chain.publicClient.readContract({
+          address: jobRegistry,
+          abi: jobRegistryAbi,
+          functionName: "balanceOf",
+          args: [owner],
+          ...pin,
+        }),
+        chain.publicClient.readContract({
+          address: jobRegistry,
+          abi: jobRegistryAbi,
+          functionName: "syncSeq",
+          ...pin,
+        }),
+      ]);
+      return { balance, landedSeq: BigInt(landedSeq) };
+    }),
   );
 }
 
@@ -134,7 +154,7 @@ export async function openObligations(
   return total;
 }
 
-/** The owner's balance, what its open orders reserve, and what is left for anything new. */
+/** The owner's balance, what its open orders and sync calls reserve, and what is left for anything new. */
 export interface Funds {
   balance: bigint;
   reserved: bigint;
@@ -142,7 +162,12 @@ export interface Funds {
   available: bigint;
 }
 
-/** {@link balanceOf} and {@link openObligations} together. */
+/**
+ * {@link ledgerOf}, {@link openObligations} and the sync calls' reservation
+ * (`syncReserved`: open locks, and charges whose batch has not landed)
+ * together. Every funds decision reads this, under {@link underOwnerFunds}: the
+ * job quote, the batch planner, the balance read and the sync hold door.
+ */
 export async function fundsOf(
   chain: Chain,
   db: Queryable,
@@ -151,11 +176,15 @@ export async function fundsOf(
   feeBps: number,
   now: bigint,
 ): Promise<Funds> {
-  const [balance, reserved] = await Promise.all([
-    balanceOf(chain, jobRegistry, owner),
-    openObligations(db, Buffer.from(owner.slice(2), "hex"), feeBps, now),
+  const ownerBytes = Buffer.from(owner.slice(2), "hex");
+  const [{ balance, landedSeq }, orders] = await Promise.all([
+    ledgerOf(chain, jobRegistry, owner),
+    openObligations(db, ownerBytes, feeBps, now),
   ]);
-  return { balance, reserved, available: balance > reserved ? balance - reserved : 0n };
+  const sync = await syncReserved(db, ownerBytes, now, landedSeq);
+  const reserved = orders + sync;
+  const available = balance > reserved ? balance - reserved : 0n;
+  return { balance, reserved, available };
 }
 
 /** What `owner` can still fund: its balance less what its open orders will lock. Negative when over-committed. */

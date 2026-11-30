@@ -9,6 +9,7 @@ import {
   encodeFunctionResult,
   HttpRequestError,
   RpcRequestError,
+  zeroHash,
   type Abi,
   type Hex,
 } from "viem";
@@ -85,6 +86,10 @@ export function testConfig(overrides: Partial<Config> = {}): Config {
     jobRateLimit: 0,
     moneyRateLimit: 24,
     payoutIntervalMs: 86_400_000,
+    publicUrl: "https://api.vorq.test",
+    settlerKey: `0x${"22".repeat(32)}`,
+    sync: { holdSecs: 1800, settleIntervalSecs: 3600 },
+    x402: { facilitatorUrl: "http://127.0.0.1:1", cdpApiKey: null, minTopup: 5_000_000n },
     addresses: ADDRESSES,
     ...overrides,
   };
@@ -114,10 +119,16 @@ export interface StubOptions {
    * sound one.
    */
   views?: Record<string, unknown | ((args: readonly unknown[]) => unknown)>;
-  /** What the pre-relay simulate does. A function so it can change per call. */
-  simulate?: () => Simulate;
+  /**
+   * What the pre-relay simulate does. A function so it can change per call,
+   * given the call decoded: a keeper that simulates `proposeSync` and
+   * `settleSync` in one pass needs them answered apart.
+   */
+  simulate?: (call: { functionName: string; args: readonly unknown[] }) => Simulate | Promise<Simulate>;
   /** The head `latest` resolves to — the one this node indexes at. */
   latestBlock?: bigint;
+  /** Every block's timestamp, the chain's clock. 1 800 000 000 when omitted. */
+  blockTimestamp?: () => bigint;
   /**
    * `eth_getCode`, by address (lower-cased). Anything not named answers `0x`.
    *
@@ -220,6 +231,10 @@ export interface StubOptions {
    * fires. This is the send RTT R71 measured the queue's latency against.
    */
   sendDelayMs?: number;
+  /** Answer `eth_getTransactionByHash` with `null`: the endpoint has dropped the transaction. */
+  lostTransactions?: boolean;
+  /** Answer `eth_getTransactionByHash` with no block: the transaction is pending. */
+  pendingTransactions?: boolean;
 }
 
 export interface StubChain {
@@ -309,8 +324,9 @@ const MUTATIONS = new Set([
   "fail",
   "setIdentity",
   "requestCapacity",
-  // The deposit door's relay.
+  // The deposit door's relay, and the x402 top-up's.
   "deposit",
+  "sweep",
   // The payout keeper's three.
   "payProvider",
   "payRelayer",
@@ -324,6 +340,9 @@ const MUTATIONS = new Set([
   "setAsks",
   // The withdraw keeper's one call.
   "withdraw",
+  // The sync settlement keeper's two calls, simulated from the settler.
+  "proposeSync",
+  "settleSync",
   // The reclaim keeper's one call. Here for the same reason as the rest: it is a
   // mutation the node simulates before relaying, and a stub that answered it as
   // a view would make the keeper's whole lost-race path — the case where a
@@ -372,7 +391,7 @@ export function stubChain(config: Config, options: StubOptions = {}): StubChain 
     number: hexQuantity(numberValue),
     hash: `0x${"ab".repeat(32)}`,
     parentHash: `0x${"cd".repeat(32)}`,
-    timestamp: hexQuantity(1_800_000_000n),
+    timestamp: hexQuantity(options.blockTimestamp?.() ?? 1_800_000_000n),
     baseFeePerGas: hexQuantity(1_000_000_000n),
     gasLimit: hexQuantity(30_000_000n),
     gasUsed: "0x0",
@@ -500,7 +519,7 @@ export function stubChain(config: Config, options: StubOptions = {}): StubChain 
           if (options.callError !== undefined) throw options.callError();
 
           if (mutating) {
-            const outcome = options.simulate?.() ?? { kind: "ok" as const };
+            const outcome = (await options.simulate?.({ functionName, args })) ?? { kind: "ok" as const };
             if (outcome.kind === "revert") {
               throw revertError(
                 encodeErrorResult({ abi, errorName: outcome.errorName }),
@@ -518,6 +537,23 @@ export function stubChain(config: Config, options: StubOptions = {}): StubChain 
           }
           // No exit pending, unless a test says otherwise.
           if (functionName === "exitAt" && !(functionName in views)) {
+            return encodeFunctionResult({ abi, functionName, result: 0n as never });
+          }
+          // No sync batch landed, unless a test says otherwise.
+          if (functionName === "syncSeq" && !(functionName in views)) {
+            return encodeFunctionResult({ abi, functionName, result: 0n as never });
+          }
+          // The registry's constant: 72 hours. No batch proposed, no settler change and no delay, unless a test says otherwise.
+          if (functionName === "SYNC_CONSENT" && !(functionName in views)) {
+            return encodeFunctionResult({ abi, functionName, result: 259_200n as never });
+          }
+          if (functionName === "syncProposed" && !(functionName in views)) {
+            return encodeFunctionResult({ abi, functionName, result: [zeroHash, 0, 0n] as never });
+          }
+          if (functionName === "settlerEpoch" && !(functionName in views)) {
+            return encodeFunctionResult({ abi, functionName, result: 0 as never });
+          }
+          if (functionName === "syncDelay" && !(functionName in views)) {
             return encodeFunctionResult({ abi, functionName, result: 0n as never });
           }
           if (!(functionName in views)) {
@@ -583,12 +619,13 @@ export function stubChain(config: Config, options: StubOptions = {}): StubChain 
           };
 
         case "eth_getTransactionByHash":
+          if (options.lostTransactions === true) return null;
           return {
             hash: (params as [Hex])[0],
             nonce: "0x7",
-            blockHash: `0x${"ab".repeat(32)}`,
-            blockNumber: hexQuantity(latest),
-            transactionIndex: "0x0",
+            blockHash: options.pendingTransactions === true ? null : `0x${"ab".repeat(32)}`,
+            blockNumber: options.pendingTransactions === true ? null : hexQuantity(latest),
+            transactionIndex: options.pendingTransactions === true ? null : "0x0",
             from: `0x${"99".repeat(20)}`,
             to: config.addresses.jobRegistry,
             value: "0x0",

@@ -65,6 +65,9 @@ export const EXPOSED_HEADERS = [
   "x-vorq-page-truncated",
   "x-vorq-next-offset",
   "x-should-retry",
+  // x402: the offer on a top-up's `402`, and the settlement on its answer.
+  "payment-required",
+  "payment-response",
 ] as const;
 
 /**
@@ -152,10 +155,11 @@ export function registerCors(app: FastifyInstance, config: Config): void {
     // from each `GET`; `OPTIONS` is the plugin's own and needs no listing.
     methods: ["GET", "HEAD", "POST", "PUT"],
     // `sign-in-with-x` for the sign-in, `content-type` for both the JSON
-    // bodies and the `multipart/form-data` of `POST /v1/files`. Listed rather
-    // than reflected from `Access-Control-Request-Headers`, so what this node
+    // bodies and the `multipart/form-data` of `POST /v1/files`, and
+    // `payment-signature` for an x402 top-up's payment. Listed rather than
+    // reflected from `Access-Control-Request-Headers`, so what this node
     // accepts is a statement and not an echo.
-    allowedHeaders: ["sign-in-with-x", "content-type"],
+    allowedHeaders: ["sign-in-with-x", "content-type", "payment-signature"],
     exposedHeaders: [...EXPOSED_HEADERS],
     // Ten minutes of preflight cache. Chrome caps it at 7200 s and Firefox at
     // 86400 s, so this is well inside both, and short enough that an allowlist

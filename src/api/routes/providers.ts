@@ -7,13 +7,15 @@ import { Address, AsOfBlock, errors, HexOut, Int, Nullable, Uint32 } from "../sc
 import { jsonb } from "../wire.js";
 
 /**
- * The provider directory, as the projection holds it, with the display name
- * this coordinator curates (`provider_names`; on no chain log).
+ * The provider directory, as the projection holds it, with the display name and
+ * the sync endpoint this coordinator curates (`provider_names`,
+ * `provider_endpoints`; on no chain log, set by an operator).
  */
 
 export interface ProviderRow {
   provider_id: bigint;
   name: string | null;
+  endpoint: string | null;
   operator: Buffer;
   box_key: Buffer | null;
   /** `evidence::text` — the raw `jsonb` text, never a parsed value (R51). */
@@ -27,7 +29,7 @@ export interface ProviderRow {
 }
 
 const PROVIDER_QUERY = `
-  SELECT p.provider_id, n.name, p.operator, p.box_key, p.evidence::text AS evidence,
+  SELECT p.provider_id, n.name, e.url AS endpoint, p.operator, p.box_key, p.evidence::text AS evidence,
          p.listed, p.reputation, p.allow_all_models, p.allowed_models,
          -- effectiveCap, in SQL and to the chain's formula. Every input is
          -- load-bearing (R12): reputation scales it, the ceiling caps what may
@@ -38,11 +40,13 @@ const PROVIDER_QUERY = `
          (SELECT count(*) FROM jobs j WHERE j.provider_id = p.provider_id AND j.state = 1)
            AS active_jobs
   FROM providers p
-  LEFT JOIN provider_names n ON n.provider_id = p.provider_id`;
+  LEFT JOIN provider_names n ON n.provider_id = p.provider_id
+  LEFT JOIN provider_endpoints e ON e.provider_id = p.provider_id`;
 
 const evmProvider = (row: ProviderRow) => ({
   provider_id: row.provider_id,
   name: row.name,
+  endpoint: row.endpoint,
   operator: row.operator,
   box_key: row.box_key,
   evidence: jsonb(row.evidence),
@@ -57,6 +61,13 @@ const evmProvider = (row: ProviderRow) => ({
 export const EvmProvider = Type.Object({
   provider_id: Int(),
   name: Nullable(Type.String({ description: "The display name this coordinator gives the provider; not on chain." })),
+  endpoint: Nullable(
+    Type.String({
+      description:
+        "The provider's sync endpoint, a base URL with no path (the OpenAI base URL is `<endpoint>/v1`); " +
+        "set by this coordinator, not on chain.",
+    }),
+  ),
   operator: HexOut("The operator address that signs this provider's ops."),
   box_key: Nullable(HexOut("The X25519 key a designated order is sealed to.")),
   evidence: Type.Unknown({ description: "The provider's published identity evidence, as JSON." }),

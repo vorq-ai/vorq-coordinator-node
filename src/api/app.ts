@@ -24,6 +24,7 @@ import { balanceRoutes } from "./routes/balance.js";
 import { postRoutes } from "./routes/post.js";
 import { providerRoutes } from "./routes/providers.js";
 import { relayRoutes } from "./routes/relay.js";
+import { syncRoutes } from "./routes/sync.js";
 import { compileSchema, validationFailure } from "./schemas/ajv.js";
 import { AsOfBlock, Int, Nullable } from "./schemas/common.js";
 import { toJsonText } from "./serialize.js";
@@ -393,6 +394,11 @@ function routes(
   // read from the chain, and the reservation from the open orders this node
   // holds itself — rows it writes, not rows the indexer has to reach.
   balanceRoutes(app, { db, config, chain });
+  // The sync tier's provider doors and the caller's read. Outside the gate: the
+  // hold reads the balance from the chain and the ledger rows this node writes,
+  // and a call refused because the index trails by a block is a stream that
+  // never starts.
+  syncRoutes(app, { db, config, chain });
   // The batch input door. Outside the gate because it reads no index at all: the
   // object store and this node's own `files` table are its whole dependency set,
   // so index freshness has nothing to say about an upload (R28).

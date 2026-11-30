@@ -555,6 +555,8 @@ export interface ChainParams {
   treasury(): Promise<Address>;
   /** Whether an SLA of `secs` may be posted. */
   slaAllowed(secs: number): Promise<boolean>;
+  /** `SYNC_CONSENT`: how long a sync call's consent lasts, seconds. */
+  syncConsent(): Promise<bigint>;
   /** Drops every cached value. Used for the re-check immediately before relaying. */
   bust(): void;
 }
@@ -581,6 +583,8 @@ export function chainParams(reader: ChainReader, addresses: Addresses): ChainPar
   const depositFee = cell(() => client.readContract({ ...at, functionName: "depositFee" }));
   // R77-off-request-path: as `feeBps` above — reached only through `configRead`.
   const treasury = cell(() => client.readContract({ ...at, functionName: "treasury" }));
+  // R77-off-request-path: as `feeBps` above — the sync hold door and `GET /evm/chain` wrap it in a `viewRead`.
+  const syncConsent = cell(async () => BigInt(await client.readContract({ ...at, functionName: "SYNC_CONSENT" })));
 
   // One cell per `secs`: the answer differs per value, and the set of SLAs a
   // node is asked about is small and bounded by what providers actually list.
@@ -607,11 +611,13 @@ export function chainParams(reader: ChainReader, addresses: Addresses): ChainPar
     depositFee: () => depositFee.get(),
     treasury: () => treasury.get(),
     slaAllowed: (secs: number) => slaCell(secs).get(),
+    syncConsent: () => syncConsent.get(),
     bust() {
       feeBps.bust();
       gasFee.bust();
       depositFee.bust();
       treasury.bust();
+      syncConsent.bust();
       sla.clear();
     },
   };

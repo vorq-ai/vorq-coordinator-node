@@ -1,12 +1,12 @@
+import type { FastifyReply } from "fastify";
 import { Type } from "typebox";
-import { encodeFunctionData, getAddress, type Abi, type Hex } from "viem";
+import { encodeFunctionData, erc20Abi, getAddress, hashTypedData, type Hex } from "viem";
 import { jobRegistryAbi } from "../../abi/jobRegistry.js";
 import { atFloor, chainParams, type Chain, type ChainParams } from "../../chain/client.js";
-import { hasCodeAtFloor, walletNotDeployed } from "../../chain/owner-sig.js";
-import { decodeRevert, isVerdict } from "../../chain/revert.js";
+import { hasCodeAtFloor, tokenSigValid, walletNotDeployed } from "../../chain/owner-sig.js";
 import type { Address } from "../../config.js";
 import { formatUsd } from "../../money.js";
-import { sendFailure, viewRead } from "../chain-failure.js";
+import { viewRead } from "../chain-failure.js";
 import {
   addressOf,
   chainGate,
@@ -16,11 +16,28 @@ import {
   type App,
   type RouteDeps,
 } from "../deps.js";
-import { ApiError } from "../errors.js";
-import { exitAtOf, fundsOf, underOwnerFunds } from "../funding.js";
+import { ApiError, errorBody } from "../errors.js";
+import { exitAtOf, fundsOf, ledgerOf, underOwnerFunds } from "../funding.js";
 import { moneyLimiter } from "../rate-limit.js";
+import { simulateThenRelay } from "../simulate-relay.js";
+import {
+  assertPaymentFor,
+  bazaarExtension,
+  decodePayment,
+  encodeHeader,
+  FacilitatorUnavailable,
+  httpFacilitator,
+  PAYMENT_SIGNATURE_HEADER,
+  PaymentRefusal,
+  requirementsOf,
+  VALID_BEFORE_MARGIN_SECONDS,
+  type Payment,
+  type Requirements,
+  type SettleResponse,
+} from "../../x402.js";
 import {
   Address as AddressIn,
+  ErrorEnvelope,
   SIGN_IN,
   errors,
   Hex32,
@@ -56,6 +73,10 @@ import { usdParam } from "../usd.js";
  * sign-in of one wallet relaying another's signed deposit is as harmless as a
  * stranger relaying it: the contract only ever moves the signer's own funds.
  *
+ * `POST /v1/deposits/x402/{owner}` is the third door: a top-up paid with an x402
+ * payment to the owner's deposit address, swept into the balance by this node's
+ * relayer. See `topupRoutes` below.
+ *
  * The deposit simulates the exact transaction from the relayer before any gas
  * is spent, and runs under the owner's funds queue (`underOwnerFunds`), so no
  * concurrent post or batch hold of the same owner decides against a balance it
@@ -80,8 +101,6 @@ import { usdParam } from "../usd.js";
 
 /** How long the node waits for a relayed deposit's receipt. */
 const RECEIPT_TIMEOUT_MS = 60_000;
-
-const ABIS: readonly Abi[] = [jobRegistryAbi as Abi];
 
 /**
  * EIP-3009's `authorizationState(authorizer, nonce)` — whether a deposit
@@ -114,6 +133,18 @@ const BalanceBody = Type.Object({
         "null when none is pending; while one is, no new order can lock this balance.",
     ),
   ),
+});
+
+/**
+ * The top-up door's answer: what the chain says, and nothing this node holds.
+ * The door takes no sign-in, so it never tells what a wallet's orders and sync
+ * calls reserve.
+ */
+const TopupBody = Type.Object({
+  owner: BalanceBody.properties.owner,
+  balance: BalanceBody.properties.balance,
+  deposit_fee: BalanceBody.properties.deposit_fee,
+  exit_at: BalanceBody.properties.exit_at,
 });
 
 export function balanceRoutes(app: App, deps: RouteDeps): void {
@@ -243,6 +274,411 @@ export function balanceRoutes(app: App, deps: RouteDeps): void {
     });
     },
   );
+
+  // The x402 top-up shares this module's money limit: a sweep is a deposit
+  // relayed for the owner, and counts as one.
+  topupRoutes(app, deps, limiter, (chain) =>
+    viewRead("config_read", () => configOf(chain).depositFee()),
+  );
+}
+
+/** `JobRegistry.depositAddress(owner)` at the node's floor: the CREATE2 address an x402 top-up pays. */
+function depositAddressOf(chain: Chain, jobRegistry: Address, owner: Address): Promise<Address> {
+  return viewRead("deposit_address_read", () =>
+    atFloor(chain, (pin) =>
+      chain.publicClient.readContract({
+        address: jobRegistry,
+        abi: jobRegistryAbi,
+        functionName: "depositAddress",
+        args: [owner],
+        ...pin,
+      }),
+    ),
+  ) as Promise<Address>;
+}
+
+/**
+ * `POST /v1/deposits/x402/{owner}?amount=<USD>`: a top-up paid with an x402 v2
+ * `exact` payment, open to anyone, because the money is the payer's and the
+ * credit can only ever be the owner's.
+ *
+ * The payment is an EIP-3009 transfer of `amount` to `depositAddress(owner)`,
+ * the per-wallet CREATE2 address the registry derives; `sweep(owner)`,
+ * permissionless, credits whatever sits there to the owner on `deposit`'s terms.
+ *
+ * ```
+ * no PAYMENT-SIGNATURE     402 + PAYMENT-REQUIRED (the offer, with the Bazaar extension)
+ * a payment for the offer  verify → settle → sweep → 200 {owner, balance, deposit_fee, exit_at}
+ *                          + PAYMENT-RESPONSE
+ * 400 amount_below_minimum / payment_malformed / payment_mismatch    before any facilitator call
+ * 402 payment_invalid      outside its validity window, not the payer's signature, or the payer
+ *                          short of the amount — before any facilitator call — or the facilitator's
+ *                          verify refused it; a fresh PAYMENT-REQUIRED
+ * 402 payment_failed       the facilitator's settle refused it; PAYMENT-RESPONSE says why
+ * 503 facilitator_unavailable   no verdict; after a settle the payment may have moved   RETRYABLE
+ * 503 sweep_pending        the payment settled and the credit has not landed           RETRYABLE
+ * ```
+ *
+ * **The retry completes the credit, and the chain is the only state it needs.**
+ * The authorization's `(from, nonce)` is single-use on the token, so once it
+ * reads used, the payment has moved, and the same request skips the
+ * facilitator and sweeps. Less than `X402_MIN_TOPUP_USD` at the address, or a
+ * sweep finding nothing above the deposit fee there (`BadDepositValue`), means
+ * the credit already landed — this request's or anyone's — and answers the
+ * balance with nothing relayed and no money-limit slot taken. A sweep can only
+ * ever credit the owner, so a request that merely claims a spent authorization
+ * gets nothing.
+ *
+ * The answer carries only chain state — `JobRegistry.balanceOf`, the deposit
+ * fee and `exitAt` — since anyone may call this door for any wallet.
+ */
+function topupRoutes(
+  app: App,
+  deps: RouteDeps,
+  limiter: ReturnType<typeof moneyLimiter>,
+  depositFeeOf: (chain: Chain) => Promise<bigint>,
+): void {
+  const facilitator = httpFacilitator(deps.config.x402);
+  const { addresses } = deps.config;
+
+  /** The payment token's `balanceOf(holder)` at the node's floor. */
+  const tokenBalanceOf = (chain: Chain, holder: Address) =>
+    viewRead("token_balance_read", () =>
+      atFloor(chain, (pin) =>
+        chain.publicClient.readContract({
+          address: addresses.usdc,
+          abi: erc20Abi,
+          functionName: "balanceOf",
+          args: [holder],
+          ...pin,
+        }),
+      ),
+    );
+
+  /** The door's `200` body, read at the node's floor. */
+  async function topupBody(chain: Chain, owner: Address) {
+    const [{ balance }, exitAt, depositFee] = await Promise.all([
+      ledgerOf(chain, addresses.jobRegistry, owner),
+      exitAtOf(chain, addresses.jobRegistry, owner),
+      depositFeeOf(chain),
+    ]);
+    return {
+      owner,
+      balance: formatUsd(balance, addresses.decimals),
+      deposit_fee: formatUsd(depositFee, addresses.decimals),
+      exit_at: exitAt === 0n ? null : Number(exitAt),
+    };
+  }
+
+  /**
+   * Why the payment cannot settle, checked here so a payment no facilitator
+   * would take never reaches one: outside `validAfter ≤ now` and
+   * `now + VALID_BEFORE_MARGIN_SECONDS ≤ validBefore`, the payer holding less
+   * than the amount, or not the payer's `TransferWithAuthorization` under the
+   * token's domain (a key, an ERC-1271 wallet, or an ERC-6492 wallet not yet
+   * deployed). Nothing stricter than the facilitator's own verify; `null` when
+   * none applies. The balance is read before the signature, so a payer that
+   * holds nothing never reaches a wallet's `eth_call`.
+   */
+  async function unpayable(chain: Chain, payment: Payment, requirements: Requirements): Promise<string | null> {
+    const { authorization } = payment;
+    let validAfter: bigint;
+    let validBefore: bigint;
+    try {
+      validAfter = BigInt(authorization.validAfter);
+      validBefore = BigInt(authorization.validBefore);
+    } catch {
+      return "validAfter and validBefore must be integers";
+    }
+    const now = BigInt(Math.floor(Date.now() / 1000));
+    if (now < validAfter) return "the authorization is not valid yet";
+    if (validBefore < now + BigInt(VALID_BEFORE_MARGIN_SECONDS)) {
+      return `the authorization expires in under ${VALID_BEFORE_MARGIN_SECONDS} seconds`;
+    }
+    if ((await tokenBalanceOf(chain, authorization.from)) < BigInt(requirements.amount)) {
+      return "the payer holds less than the amount";
+    }
+
+    const digest = hashTypedData({
+      domain: {
+        name: requirements.extra.name,
+        version: requirements.extra.version,
+        chainId: addresses.chainId,
+        verifyingContract: requirements.asset,
+      },
+      types: {
+        TransferWithAuthorization: [
+          { name: "from", type: "address" },
+          { name: "to", type: "address" },
+          { name: "value", type: "uint256" },
+          { name: "validAfter", type: "uint256" },
+          { name: "validBefore", type: "uint256" },
+          { name: "nonce", type: "bytes32" },
+        ],
+      },
+      primaryType: "TransferWithAuthorization",
+      message: {
+        from: authorization.from,
+        to: authorization.to,
+        value: BigInt(authorization.value),
+        validAfter,
+        validBefore,
+        nonce: authorization.nonce,
+      },
+    });
+    if (!(await tokenSigValid(chain, requirements.asset, authorization.from, digest, payment.signature))) {
+      return "the signature is not the payer's for this authorization";
+    }
+    return null;
+  }
+
+  /** Whether the authorization `(from, nonce)` is spent on the payment token. */
+  const spent = (chain: Chain, payment: Payment) =>
+    viewRead("authorization_state_read", () =>
+      atFloor(chain, (pin) =>
+        chain.publicClient.readContract({
+          address: addresses.usdc,
+          abi: authorizationStateAbi,
+          functionName: "authorizationState",
+          args: [payment.authorization.from, payment.authorization.nonce],
+          ...pin,
+        }),
+      ),
+    );
+
+  /** The `402` offer: the envelope in the body, the `PaymentRequired` in its header. */
+  async function offer(
+    reply: FastifyReply,
+    chain: Chain,
+    owner: Address,
+    amountUsd: string,
+    requirements: Requirements,
+    error: ApiError,
+  ) {
+    const fee = await depositFeeOf(chain);
+    const credited = formatUsd(BigInt(requirements.amount) - fee, addresses.decimals);
+    const example = {
+      owner,
+      balance: credited,
+      deposit_fee: formatUsd(fee, addresses.decimals),
+      exit_at: null,
+    };
+    const paymentRequired = {
+      x402Version: 2,
+      error: error.message,
+      resource: {
+        url: `${deps.config.publicUrl}/v1/deposits/x402/${owner}?amount=${amountUsd}`,
+        description: "Top up a wallet's prepaid VORQ balance with USDC.",
+        mimeType: "application/json",
+      },
+      accepts: [requirements],
+      extensions: { bazaar: bazaarExtension(owner, amountUsd, example) },
+    };
+    return reply
+      .code(402)
+      .header("payment-required", encodeHeader(paymentRequired))
+      .header("cache-control", "no-store")
+      .header("x-vorq-retryable", "false")
+      .send(errorBody(error));
+  }
+
+  /** `503 sweep_pending`: the money moved and the credit has not; the same request completes it. */
+  const sweepPending = (settled: SettleResponse | null, cause: unknown): ApiError =>
+    new ApiError(
+      503,
+      "relay_unavailable",
+      `the payment settled${settled?.transaction ? ` (${settled.transaction})` : ""} and the credit has not ` +
+        `landed (${cause instanceof Error ? cause.message : String(cause)}). Send the same request again to ` +
+        "complete it: it settles nothing a second time.",
+      null,
+      "sweep_pending",
+    );
+
+  /**
+   * `sweep(owner)`, simulated, relayed and confirmed, under the owner's funds
+   * queue and its money limit. Less than `X402_MIN_TOPUP_USD` at the deposit
+   * address, or `BadDepositValue`, is nothing left to sweep: the credit already
+   * landed, so nothing is relayed. Below the minimum no slot is taken either, so
+   * dust sent to the address cannot spend the owner's money limit.
+   */
+  async function credit(chain: Chain, owner: Address, depositAddress: Address): Promise<void> {
+    const data = encodeFunctionData({ abi: jobRegistryAbi, functionName: "sweep", args: [owner] });
+    await underOwnerFunds(owner, async () => {
+      if ((await tokenBalanceOf(chain, depositAddress)) < deps.config.x402.minTopup) return;
+      const release = limiter.take(owner, 0n);
+      try {
+        await simulateThenRelay(chain, addresses.jobRegistry, data);
+      } catch (error) {
+        release();
+        if (error instanceof ApiError && error.code === "BadDepositValue") return;
+        throw error;
+      }
+    });
+  }
+
+  app.post(
+    "/v1/deposits/x402/:owner",
+    {
+      onRequest: chainGate(deps.chain),
+      schema: {
+        tags: ["balance"],
+        summary: "Top up a prepaid balance with an x402 payment",
+        description:
+          "No sign-in. Without `PAYMENT-SIGNATURE`: `402` with the x402 v2 offer in `PAYMENT-REQUIRED` " +
+          "(`exact`, the payment token, `payTo` = the owner's deposit address). With it: the facilitator " +
+          "verifies and settles the payment, this node relays `sweep(owner)`, and the answer is the " +
+          "on-chain balance, with `PAYMENT-RESPONSE`. A `503 sweep_pending` is completed by sending the " +
+          "same request again.",
+        params: Type.Object({ owner: AddressIn({ description: "The wallet to credit." }) }),
+        querystring: Type.Object({
+          amount: Usd({ description: "What the payment moves, in USD, deposit fee included." }),
+        }),
+        response: { 200: TopupBody, 402: ErrorEnvelope, ...errors(400, 429, 503) },
+      },
+    },
+    async (request, reply) => {
+      const chain = requireChain(deps.chain);
+      const owner = getAddress(request.params.owner) as Address;
+      const amount = usdParam(request.query.amount, addresses.decimals, "amount");
+      const { minTopup } = deps.config.x402;
+      if (amount < minTopup) {
+        throw new ApiError(
+          400,
+          "invalid_request",
+          `amount must be at least ${formatUsd(minTopup, addresses.decimals)}`,
+          "amount",
+          "amount_below_minimum",
+        );
+      }
+      const amountUsd = formatUsd(amount, addresses.decimals);
+      const requirements = requirementsOf(
+        addresses,
+        await depositAddressOf(chain, addresses.jobRegistry, owner),
+        amount,
+      );
+
+      const header = request.headers[PAYMENT_SIGNATURE_HEADER];
+      if (header === undefined) {
+        return offer(
+          reply,
+          chain,
+          owner,
+          amountUsd,
+          requirements,
+          new ApiError(402, "invalid_request", "PAYMENT-SIGNATURE header is required", null, "payment_required"),
+        );
+      }
+
+      let payment: Payment;
+      try {
+        payment = decodePayment(header);
+        assertPaymentFor(payment, requirements);
+      } catch (error) {
+        if (!(error instanceof PaymentRefusal)) throw error;
+        throw new ApiError(400, "invalid_request", error.message, error.field, error.code);
+      }
+
+      let settled: SettleResponse | null = null;
+      if (!(await spent(chain, payment))) {
+        // A wallet at its money limit is told before its payment moves, not after.
+        limiter.check(owner, 0n);
+        const why = await unpayable(chain, payment, requirements);
+        if (why !== null) {
+          return offer(
+            reply,
+            chain,
+            owner,
+            amountUsd,
+            requirements,
+            new ApiError(402, "invalid_request", `the payment cannot settle: ${why}`, null, "payment_invalid"),
+          );
+        }
+        let verdict;
+        try {
+          verdict = await facilitator.verify(payment, requirements);
+        } catch (error) {
+          if (!(error instanceof FacilitatorUnavailable)) throw error;
+          throw new ApiError(503, "facilitator_unavailable", error.message, null, "facilitator_unreachable");
+        }
+        if (!verdict.isValid) {
+          return offer(
+            reply,
+            chain,
+            owner,
+            amountUsd,
+            requirements,
+            new ApiError(
+              402,
+              "invalid_request",
+              `the facilitator refused the payment: ${verdict.invalidReason ?? "invalid"}`,
+              null,
+              "payment_invalid",
+            ),
+          );
+        }
+        try {
+          settled = await facilitator.settle(payment, requirements);
+        } catch (error) {
+          if (!(error instanceof FacilitatorUnavailable)) throw error;
+          throw new ApiError(
+            503,
+            "facilitator_unavailable",
+            `${error.message}; the payment may have settled. Send the same request again: once it has, ` +
+              "the request completes the credit",
+            null,
+            "settle_indeterminate",
+          );
+        }
+        if (!settled.success) {
+          const refused = new ApiError(
+            402,
+            "invalid_request",
+            `the facilitator could not settle the payment: ${settled.errorReason ?? "failed"}`,
+            null,
+            "payment_failed",
+          );
+          return reply
+            .code(402)
+            .header(
+              "payment-response",
+              encodeHeader({
+                success: false,
+                errorReason: settled.errorReason ?? "failed",
+                transaction: settled.transaction ?? "",
+                network: requirements.network,
+                payer: payment.authorization.from,
+              }),
+            )
+            .header("x-vorq-retryable", "false")
+            .send(errorBody(refused));
+        }
+      }
+
+      // The money has moved. Every failure from here is retryable, and says so.
+      try {
+        // Raise the floor to the settlement's block, so the sweep's simulate
+        // reads the transfer that funded the deposit address.
+        if (settled !== null && settled.transaction !== "") {
+          await chain.receipt(settled.transaction as Hex, RECEIPT_TIMEOUT_MS);
+        }
+        await credit(chain, owner, requirements.payTo);
+      } catch (error) {
+        throw sweepPending(settled, error);
+      }
+      return reply
+        .code(200)
+        .header(
+          "payment-response",
+          encodeHeader({
+            success: true,
+            transaction: settled?.transaction ?? "",
+            network: requirements.network,
+            payer: payment.authorization.from,
+          }),
+        )
+        .send(await topupBody(chain, owner));
+    },
+  );
 }
 
 /**
@@ -252,64 +688,4 @@ export function balanceRoutes(app: App, deps: RouteDeps): void {
  */
 async function requireDeployedFor(chain: Chain, owner: Address, signature: Hex): Promise<void> {
   if (signature.length !== 2 + 2 * 65 && !(await hasCodeAtFloor(chain, owner))) throw walletNotDeployed(owner);
-}
-
-/** `409`, refused, with the reason as `code`. Not retryable (R57). */
-function refusal(code: string, message: string, param: string | null): ApiError {
-  return new ApiError(409, "invalid_request", message, param, code);
-}
-
-/**
- * `eth_call` the exact transaction from the relayer, then send it, then wait for
- * its receipt.
- *
- * At the node's floor, like every op the relayer sends: `latest` on a
- * load-balanced endpoint can be a node that has not seen what this node just
- * relayed.
- *
- * A refusal is a verdict only if the endpoint actually returned one (R72): an
- * unreachable endpoint, a rate limit or an empty relayer wallet is the node's
- * failure and answers `503`, retryably, through `sendFailure`.
- */
-async function simulateThenRelay(chain: Chain, to: Address, data: Hex): Promise<void> {
-  const classify = (error: unknown): ApiError => {
-    if (!isVerdict(error)) return sendFailure(error);
-    const revert = decodeRevert(error, ABIS);
-    const detail = revert.reason === "unknown" && revert.raw !== null ? ` (${revert.raw})` : "";
-    return refusal(revert.reason, `the chain refused this transaction: ${revert.reason}${detail}`, null);
-  };
-
-  let gas: bigint;
-  try {
-    await atFloor(chain, (pin) => chain.publicClient.call({ account: chain.account.address, to, data, ...pin }));
-    gas = await atFloor(chain, (pin) =>
-      chain.publicClient.estimateGas({ account: chain.account, to, data, ...pin }),
-    );
-  } catch (error) {
-    throw classify(error);
-  }
-
-  let txHash: Hex;
-  try {
-    txHash = await chain.relay({ to, data, gas });
-  } catch (error) {
-    throw classify(error);
-  }
-
-  let status: "success" | "reverted";
-  try {
-    status = (await chain.receipt(txHash, RECEIPT_TIMEOUT_MS)).status;
-  } catch {
-    throw new ApiError(
-      504,
-      "receipt_timeout",
-      `transaction ${txHash} was relayed but no receipt arrived within ${RECEIPT_TIMEOUT_MS} ms; ` +
-        "read GET /v1/balance rather than sending it again",
-      null,
-      txHash,
-    );
-  }
-  if (status !== "success") {
-    throw refusal("reverted", `transaction ${txHash} was mined and reverted`, null);
-  }
 }

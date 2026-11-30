@@ -4,6 +4,7 @@ import {
   isAddress,
   isErc6492Signature,
   isHex,
+  parseErc6492Signature,
   recoverMessageAddress,
   type Hex,
 } from "viem";
@@ -81,6 +82,19 @@ export interface SignInContext {
  */
 const refuse = (param: string, message: string): ApiError =>
   new ApiError(401, "authentication", message, param, "invalid_sign_in");
+
+/**
+ * `signature` with any ERC-6492 wrapper removed: what a deployed wallet checks.
+ * A signature that ends in the wrapper's magic and is not one is `invalid_sign_in`.
+ */
+export function innerSignature(signature: Hex): Hex {
+  if (!isErc6492Signature(signature)) return signature;
+  try {
+    return parseErc6492Signature(signature).signature;
+  } catch {
+    throw refuse("signature", "signature ends in the ERC-6492 magic and is not an ERC-6492 wrapper.");
+  }
+}
 
 /** The EIP-4361 text the header's fields describe. */
 export function signInMessage(fields: SignIn): string {
@@ -214,8 +228,10 @@ export async function verifySignIn(
   const hash = hashMessage(message);
   let valid: boolean;
   if (await hasCodeAtFloor(chain, address)) {
-    // No contract calls it on chain, so there is no caller to stand in for.
-    valid = await erc1271Valid(chain, address, hash, signature, undefined);
+    // A deployed wallet is asked about its own signature, unwrapped, as
+    // ERC-6492 has it. No contract calls it on chain, so there is no caller to
+    // stand in for.
+    valid = await erc1271Valid(chain, address, hash, innerSignature(signature), undefined);
   } else if (isErc6492Signature(signature)) {
     valid = await erc6492Valid(chain, address, hash, signature);
   } else {

@@ -14,6 +14,7 @@ import {
   type Hex,
   type Log,
 } from "viem";
+import { randomBytes } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { askRegistryAbi } from "../src/abi/askRegistry.js";
 import { jobRegistryAbi } from "../src/abi/jobRegistry.js";
@@ -235,6 +236,12 @@ const withdrawRequested = (owner: Address, exitAt: bigint): Emit =>
 const withdrawn = (owner: Address, amount: bigint): Emit =>
   job(encodeLog(jobRegistryAbi, "Withdrawn", { owner, amount }));
 
+const syncSettled = (seq: bigint, fee: bigint): Emit =>
+  job(encodeLog(jobRegistryAbi, "SyncSettled", { seq, fee }));
+
+const syncProposed = (seq: bigint, hash: Hex, debited: bigint): Emit =>
+  job(encodeLog(jobRegistryAbi, "SyncProposed", { seq, hash, debited }));
+
 const providerRegistered = (providerId: number, operator: Address = OPERATOR): Emit =>
   registry(
     encodeLog(providerRegistryAbi, "ProviderRegistered", {
@@ -344,6 +351,8 @@ describe("decodeLog", () => {
       [ended(JOB_A, 2), "Ended"],
       [withdrawRequested(OWNER, EXPIRES), "WithdrawRequested"],
       [withdrawn(OWNER, 5n), "Withdrawn"],
+      [syncSettled(1n, 3n), "SyncSettled"],
+      [syncProposed(1n, `0x${"aa".repeat(32)}`, 3n), "SyncProposed"],
       [providerRegistered(1), "ProviderRegistered"],
       [listedChanged(1, false), "ListedChanged"],
       [capacityChanged(1, 5, 2), "CapacityChanged"],
@@ -778,6 +787,48 @@ describe.skipIf(!TEST_DATABASE_URL)("reduceRange", () => {
         4n,
       );
       expect(await exits()).toEqual([{ owner: bytes(OWNER), exit_at: 500n }]);
+    });
+  });
+
+  describe("sync batches", () => {
+    /** A charged hold of OWNER's, in batch `seq` (or none), and the state it reads back in. */
+    async function hold(seq: number | null, state = 1): Promise<string> {
+      const { rows } = await db.query<{ id: string }>(
+        `INSERT INTO sync_holds (owner, provider_id, model_id, rate_in, rate_out, units_in, units_out,
+                                 lock, state, charge, fee, created_at, expires_at, batch_seq, nonce, cap, expiry, sig)
+         VALUES ($1, 1, 7, 1000000, 2000000, 10, 10, 31, $3, 20, 0, 1, 2, $2, $4, 31, 1, $5) RETURNING id`,
+        [bytes(OWNER), seq, state, randomBytes(32), randomBytes(65)],
+      );
+      return rows[0]!.id;
+    }
+    const states = async () =>
+      (await db.query<{ batch_seq: bigint | null; state: number }>(
+        "SELECT batch_seq, state FROM sync_holds ORDER BY batch_seq NULLS LAST, state",
+      )).rows;
+
+    beforeEach(async () => {
+      await db.query("DELETE FROM sync_holds");
+    });
+
+    it("marks exactly the landed batch's holds settled, leaves its written-off ones, and a replay changes nothing", async () => {
+      await hold(1);
+      await hold(1);
+      await hold(1, 3);
+      await hold(2);
+      await hold(null);
+
+      await reduceRange(db, stream([syncSettled(1n, 0n)]), 1n);
+      const after = await states();
+      expect(after).toEqual([
+        { batch_seq: 1n, state: 2 },
+        { batch_seq: 1n, state: 2 },
+        { batch_seq: 1n, state: 3 },
+        { batch_seq: 2n, state: 1 },
+        { batch_seq: null, state: 1 },
+      ]);
+
+      await reduceRange(db, stream([syncSettled(1n, 0n), syncSettled(9n, 0n)], 2n), 3n);
+      expect(await states()).toEqual(after);
     });
   });
 

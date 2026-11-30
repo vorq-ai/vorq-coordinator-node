@@ -45,6 +45,7 @@ Every key is required:
 | `DATABASE_URL` | required | | PostgreSQL 16+ connection string. |
 | `RELAYER_KEY` | required | | Private key of the account that signs and pays for relayed transactions. |
 | `SIWX_DOMAINS` | required | | Comma-separated `host[:port]` authorities a `sign-in-with-x` header may name: the public API host, any private host providers call, and the web app's host, such as `api.example.com,coordinator.internal:8402,example.com`. Lower case, with a dotted name, an IPv4 address or `localhost`; anything else is refused at boot. See [Auth API](./auth-api.md). |
+| `PUBLIC_URL` | required | | This node's public origin, `scheme://host[:port]` with no path and no trailing slash, such as `https://api.example.com`. A sync hold refused for a short balance names the wallet's top-up URL under it. |
 | `RPC_URL` | `http://localhost:8545` | | JSON-RPC endpoint. |
 | `PORT` | `8402` | `1`–`65535` | HTTP port. The server binds `0.0.0.0`. |
 | `CORS_ORIGINS` | unset | | Comma-separated exact browser origins, such as `https://app.example.com,http://localhost:3000`. Unset sends no CORS headers. `*`, wildcard hosts, paths and trailing slashes are refused at boot. |
@@ -67,6 +68,22 @@ Every key is required:
 | `JOB_RATE_LIMIT` | `0` (no limit) | `0`–`1000000` | Jobs one wallet may submit for one model through `POST /v1/jobs` in 24 hours. Beyond it: `429 rate_limit_exceeded`. Counted in memory, so a restart resets it and each instance counts its own. |
 | `MONEY_RATE_LIMIT` | `24` | `1`–`1440` | Deposits one wallet may have relayed through `POST /v1/deposits` in 24 hours. Beyond it: `429 rate_limit_exceeded`. Counted in memory, so a restart resets it and each instance counts its own. |
 | `PAYOUT_INTERVAL_MS` | `86400000` (24 hours) | `60000`–`604800000` | How often the payout keeper relays `payProvider` for every provider with earnings, then `payRelayer` for the node's relayer, then `payTreasury`. The first pass runs at boot. |
+
+## Sync tier
+
+| Variable | Default | Range | Purpose |
+| --- | --- | --- | --- |
+| `SETTLER_KEY` | required | | Private key of the `JobRegistry` `settler`, the only account that sends `proposeSync` and `settleSync`. Keep it apart from `RELAYER_KEY`. |
+| `SYNC_HOLD_SECS` | `1800` (30 minutes) | `60`–`3600` | How long a sync hold reserves its lock without a charge. Past it the hold reserves nothing and refuses a charge `hold_expired`. |
+| `SYNC_SETTLE_INTERVAL_SECS` | `10800` (3 hours) | `60`–`18000` | How often the settlement keeper proposes the charges since its last pass and settles the batches whose `syncDelay` has passed. The first pass runs at boot, and a pass that fails or leaves a transaction pending is retried after 60 seconds, doubling. At boot the node reads `syncDelay`, `WITHDRAW_DELAY` and `SYNC_CONSENT` and refuses to start if `SYNC_HOLD_SECS + 2 × SYNC_SETTLE_INTERVAL_SECS + syncDelay + 1 hour` exceeds the lesser of the 24-hour withdrawal delay and half the 72-hour sync consent, the least a session call has left, so every charge lands before the payer's exit pays out and is proposed while its signature is valid. |
+
+## x402 top-up
+
+| Variable | Default | Range | Purpose |
+| --- | --- | --- | --- |
+| `X402_FACILITATOR_URL` | `https://api.cdp.coinbase.com/platform/v2/x402` | | The facilitator that verifies and settles top-up payments: `POST <url>/verify` and `POST <url>/settle`. An http(s) URL with no trailing slash. |
+| `CDP_API_KEY_ID`, `CDP_API_KEY_SECRET` | unset | | A CDP API key, as a pair. Required when the facilitator is `api.cdp.coinbase.com`, which authenticates every request; each carries a fresh JWT bound to its method, host and path. The secret is a base64 Ed25519 key or a PEM EC key. |
+| `X402_MIN_TOPUP_USD` | `5` | | The smallest top-up `POST /v1/deposits/x402/{owner}` takes, in USD. |
 
 ## Object storage and files
 

@@ -153,8 +153,8 @@ A client pays for jobs from a prepaid balance the `JobRegistry` holds for it. Ev
 ```
 
 - `balance` is `JobRegistry.balanceOf(owner)`, already net of every claimed job's lock.
-- `reserved` is what the owner's open orders will lock when they are claimed.
-- `available` is `balance − reserved`, never below `0`: what a new order can draw on.
+- `reserved` is what the owner's open orders will lock when they are claimed, plus its sync calls: each open lock, and each charge's `charge + fee` until its settlement batch lands.
+- `available` is `balance − reserved`, never below `0`: what a new order or a sync call can draw on.
 - `deposit_fee` is the flat fee the registry takes from each deposit.
 - `exit_at` is `JobRegistry.exitAt(owner)` in unix seconds: when a requested withdrawal pays the balance out. `null` when none is pending.
 
@@ -199,6 +199,71 @@ Relay a deposit into the prepaid balance.
 | `409` | `wallet_not_deployed` | `owner` has no code and `auth_sig` is not 65 bytes. Deploy the wallet first. |
 | `409` | contract error name | The chain refuses the deposit, for example `BadDepositValue` (`value` at or under `deposit_fee`), or `unknown` for a refusal by the payment token. |
 | `429`, `503`, `504` | | See [Errors](./errors.md). |
+
+### POST /v1/deposits/x402/{owner}
+
+Top up `owner`'s prepaid balance with an [x402](https://www.x402.org) v2 `exact` payment in the payment token, `?amount=<USD>` (the deposit fee included). No sign-in: anyone may pay into any wallet's balance.
+
+**Auth:** none (the payment is the authority) · **Index-backed:** no
+
+A stock x402 client does the whole exchange:
+
+1. `POST` without a payment. The answer is `402` with the offer in the `PAYMENT-REQUIRED` header (base64 JSON): scheme `exact` on this deployment's chain, `asset` the payment token, `amount` in atomic units, `payTo` the owner's deposit address (`JobRegistry.depositAddress(owner)`), `maxTimeoutSeconds` `300`, and `extra` the token's EIP-712 `name` and `version`. The offer also carries the Bazaar discovery extension.
+2. The client signs an EIP-3009 authorization for that offer and sends the same request with the `PAYMENT-SIGNATURE` header.
+3. The coordinator checks the payment can settle — inside its `validAfter`/`validBefore` window, signed by `from` (a key, an ERC-1271 wallet, or an ERC-6492 signature of a wallet not yet deployed), and `from` holding the amount — then has the facilitator verify and settle it, relays `JobRegistry.sweep(owner)`, which credits `amount − deposit_fee` to the owner, and answers with a `PAYMENT-RESPONSE` header naming the settlement transaction.
+
+The credit joins the balance like any deposit: jobs and sync calls draw on it alike.
+
+**Response `200`:** chain state only, since the door takes no sign-in. What the wallet's orders and sync calls reserve is on [`GET /v1/balance`](#get-v1balance).
+
+```json
+{ "owner": "0x…", "balance": "4.998", "deposit_fee": "0.002", "exit_at": null }
+```
+
+`balance` is `JobRegistry.balanceOf(owner)`; `deposit_fee` and `exit_at` are as in the [balance body](#balance).
+
+`amount` must be at least `X402_MIN_TOPUP_USD` (default `5`). Stock x402 clients refuse any payment over $1 unless the caller raises their cap (`spendControls.maxAmountPerPayment` in the TypeScript and Python clients), so a client must raise it to top up here.
+
+A sweep that fails after the payment settled answers `503 sweep_pending`, retryable. Send the same request again: once the payment's authorization is spent on the token, the coordinator skips the facilitator and only sweeps, and a credit that already landed — less than `X402_MIN_TOPUP_USD` left at the deposit address — answers the balance with nothing relayed and nothing counted against `MONEY_RATE_LIMIT`. Nothing is paid or credited twice.
+
+**Errors**
+
+| Status | `code` | Cause |
+| --- | --- | --- |
+| `400` | `amount_below_minimum` | `amount` is under `X402_MIN_TOPUP_USD`. Malformed amounts answer `400` with `code: null`. |
+| `400` | `payment_malformed` | `PAYMENT-SIGNATURE` is not a v2 `exact` payload. |
+| `400` | `payment_mismatch` | The payment is not for this offer: another `payTo`, asset, amount, network or token domain. `param` names the field. Nothing is sent to the facilitator. |
+| `402` | `payment_required` | No `PAYMENT-SIGNATURE`. The offer is in `PAYMENT-REQUIRED`. |
+| `402` | `payment_invalid` | The payment cannot settle — outside its validity window, not signed by `from`, or `from` holds less than the amount — and nothing is sent to the facilitator; or the facilitator's verify refused it. A fresh offer is in `PAYMENT-REQUIRED`. |
+| `402` | `payment_failed` | The facilitator could not settle the payment; `PAYMENT-RESPONSE` says why. Nothing moved. |
+| `429` | | The wallet is at `MONEY_RATE_LIMIT`, counted with `POST /v1/deposits`, checked before the payment moves. See [Errors](./errors.md). |
+| `503` | `facilitator_unreachable`, `settle_indeterminate` | The facilitator gave no verdict. After a settle the payment may have moved: send the same request again. |
+| `503` | `sweep_pending` | The payment settled and the credit has not landed. Send the same request again. |
+
+### GET /v1/sync/calls
+
+Every sync call of the signed-in address, newest first: what each locked and what it was charged. The provider's endpoint holds no record of either.
+
+**Auth:** sign-in · **Index-backed:** no · **Paged:** yes
+
+```json
+{
+  "owner": "0x…",
+  "calls": [
+    {
+      "id": "6f1c…", "provider_id": 7, "model_id": 3,
+      "rate_in": "2", "rate_out": "8", "units_in": 1000, "units_out": 500,
+      "lock": "0.00606", "state": "charged", "charge": "0.0018", "fee": "0.000018",
+      "usage": { "prompt_tok": 600, "cached_tok": 200, "completion_tok": 100, "rate_in_cached": "1" },
+      "created_at": 1786000000, "expires_at": 1786001800, "batch_seq": null
+    }
+  ]
+}
+```
+
+- `state` is `locked` (reserving `lock`), `expired` (reserving nothing; never charged), `charged` (reserving `charge + fee` until its batch settles, about 12 to 18 hours after the call), `settled` (in a landed `settleSync` batch) or `written_off` (never debited: every signature of the wallet had expired before its batch was proposed; reserving nothing).
+- `usage` is what was billed, clamped to the hold; `null` until charged.
+- `batch_seq` is the settlement batch that carries the charge; `null` until one does.
 
 ## Files
 

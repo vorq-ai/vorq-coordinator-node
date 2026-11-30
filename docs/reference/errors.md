@@ -36,6 +36,7 @@ Two routes answer some failures with a different body, documented on the route: 
 | `chain_unreachable` | 503 | yes | The RPC endpoint did not answer. |
 | `relay_unavailable` | 503 | yes | The coordinator could not get its own transaction or chain read through. Nothing is wrong with the request. |
 | `pinner_unavailable` | 503 | yes | The object store could not be reached, or no longer holds an object. |
+| `facilitator_unavailable` | 503 | yes | The x402 facilitator gave no verdict on a top-up: unreachable, timed out, or answered without one. `code` is `facilitator_unreachable` (verify) or `settle_indeterminate` (settle: the payment may have moved; send the same request again). |
 | `receipt_timeout` | 504 | **no** | The transaction was broadcast but no receipt arrived within 60 seconds. `code` is the transaction hash. Poll the job or provider instead of re-sending. |
 | `internal_error` | 500 | no | Unexpected failure. |
 
@@ -50,7 +51,8 @@ A `409` means the request conflicts with the state of the job, the order or the 
 | `rpc_internal`, `rate_limited` | The RPC endpoint answered `-32603` or `-32005`. |
 | `endpoint_refused` | The RPC endpoint refused the transaction for another reason. |
 | `relay_queue_full`, `relay_queue_timeout` | Too many relays are queued on the relayer account (`RELAY_MAX_DEPTH`), or one waited longer than `RELAY_QUEUE_TIMEOUT_MS`. |
-| `config_read`, `balance_read`, `exit_read`, `authorization_state_read`, `owner_code_read`, `owner_signature_read`, `sign_in_read`, `provider_id_read`, `registry_floor_read`, `claim_simulate_read`, `job_read`, `allowlist_status_read` | A named chain read failed. |
+| `sweep_pending` | An x402 top-up's payment settled and the credit has not landed. Send the same request again to complete it; nothing is paid twice. |
+| `config_read`, `balance_read`, `exit_read`, `authorization_state_read`, `deposit_address_read`, `owner_code_read`, `owner_signature_read`, `sign_in_read`, `provider_id_read`, `registry_floor_read`, `claim_simulate_read`, `job_read`, `allowlist_status_read` | A named chain read failed. |
 | `publication_skipped` | An ask snapshot was mined but the chain recorded no publication. |
 
 ## `pinner_unavailable` codes
@@ -69,6 +71,8 @@ A `409` means the request conflicts with the state of the job, the order or the 
 | `401` | `invalid_sign_in` | sign-in routes | Missing, malformed or expired `sign-in-with-x` header; `param` names the field. |
 | `413` | `body_too_large` | any JSON route | The body is over the route's limit. Upload the payload instead. |
 | `413` | `file_too_large` | `POST /v1/files` | The file is over `MAX_BLOB_BYTES`. |
-| `404` | `null` | any | Unknown route, job, provider, file or batch. |
+| `404` | `null` | any | Unknown route, job, provider, file, batch or sync hold. |
+| `402` | `payment_required` | `POST /sync/holds` | The caller sent no `PAYMENT-SIGNATURE`. The body's `accepts` names the requirement. |
+| `402` | `invalid_payment` | `POST /sync/holds` | The caller's `PAYMENT-SIGNATURE` is refused; `param` is `payment` and the message says what failed. The body's `accepts` names the requirement. |
 
 Route-specific codes are listed with each route in the [client](./client-api.md), [provider](./provider-api.md), [auth](./auth-api.md) and [escrow](./escrow-api.md) references.

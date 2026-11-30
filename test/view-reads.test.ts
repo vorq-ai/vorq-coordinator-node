@@ -160,13 +160,21 @@ describe("every request-path chain read is classified (R77)", () => {
     expect(guarded).toEqual([
       // `resolveProviderId` — `POST /evm/ops`, `PUT /evm/asks`, the handshake.
       "api/deps.ts",
-      // `balanceOf` — the owner's prepaid balance, read by `POST /v1/jobs`, the
-      // balance doors and the batch worker.
+      // `balanceOf` and `syncSeq` — the owner's prepaid balance and the last
+      // landed sync batch, read at one block by `POST /v1/jobs`, the balance
+      // doors, the sync hold door and the batch worker.
+      "api/funding.ts",
       "api/funding.ts",
       // `exitAt` — whether the owner's withdrawal is pending, read by the same three.
       "api/funding.ts",
       // `authorizationState` — whether a deposit authorization is spent, read
       // by `POST /v1/deposits` before and after it relays.
+      "api/routes/balance.ts",
+      // The x402 top-up's three: `depositAddress(owner)`, the offer's `payTo`;
+      // `authorizationState`, whether the payment already moved; and the
+      // payment token's `balanceOf`, the payer's funds and the deposit address's.
+      "api/routes/balance.ts",
+      "api/routes/balance.ts",
       "api/routes/balance.ts",
       // The claim gates' reads — the advisory gate's ladder and the claim
       // relay's funds gate — through one wrapped helper.
@@ -199,11 +207,12 @@ describe("every request-path chain read is classified (R77)", () => {
    */
   it("knows every read that is off the request path, one by one", () => {
     expect(offRequestPath.map((read) => read.file)).toEqual([
-      // `chainParams`' five cells — `feeBps`, `gasFee`, `depositFee`,
-      // `treasury`, `allowedSla` — each wrapped by its caller rather than at the
-      // cell: `post.ts`'s `configRead`, the balance doors, and for `feeBps` the
-      // `viewRead`s in `routes/relay.ts` and `routes/jobs.ts`.
+      // `chainParams`' six cells — `feeBps`, `gasFee`, `depositFee`,
+      // `treasury`, `SYNC_CONSENT`, `allowedSla` — each wrapped by its caller
+      // rather than at the cell: `post.ts`'s `configRead`, the balance doors, the
+      // sync hold door, and the `viewRead`s in `routes/relay.ts` and `routes/jobs.ts`.
       // Plus `slaFacts`' two boot-time reads.
+      "chain/client.ts",
       "chain/client.ts",
       "chain/client.ts",
       "chain/client.ts",
@@ -218,6 +227,14 @@ describe("every request-path chain read is classified (R77)", () => {
       "keepers/payouts.ts",
       "keepers/payouts.ts",
       "keepers/payouts.ts",
+      // The sync settlement keeper's boot check (`syncDelay`, `WITHDRAW_DELAY`,
+      // `SYNC_CONSENT`), its `syncSeq`, `settlerEpoch` and `syncProposed`, and the
+      // batch owners' balances it reads when a batch is short: a timer, no caller.
+      "keepers/sync-settle.ts",
+      "keepers/sync-settle.ts",
+      "keepers/sync-settle.ts",
+      "keepers/sync-settle.ts",
+      "keepers/sync-settle.ts",
       // The boot-time deployment check, `assertDomains`. One read because the
       // four contracts — the three registries and the payment token — are read
       // through a single call site.

@@ -62,6 +62,8 @@ const TABLES = [
   // The object-store name book (R73): `cid → s3_key`, written at mint time
   // because a store-minted CID carries no key to re-derive.
   "pins",
+  // Operator-set sync endpoint URLs. Preserved: no chain log carries one.
+  "provider_endpoints",
   // Operator-set display names. Preserved: no chain log carries a name.
   "provider_names",
   // Advisory matcher state: the last poll each provider made per model, with
@@ -72,6 +74,8 @@ const TABLES = [
   "quotes_live",
   // Which migrations have run. Droppable — dropping it replays every one.
   "schema_migrations",
+  // The sync ledger: charges no batch has carried on chain yet. Preserved.
+  "sync_holds",
 ];
 
 const UINT128_MAX = "340282366920938463463374607431768211455";
@@ -266,8 +270,9 @@ describe.skipIf(!TEST_DATABASE_URL)("db", () => {
 
     describe("0002_job_fees", () => {
       const CHAIN_DERIVED = ["allowlist", "asks_chain", "cursor", "jobs", "models", "providers"];
-      /** The PRESERVED tables 0001 declares: `provider_names` arrives later, in 0003. */
-      const KEPT = PRESERVED.filter((table) => table !== "provider_names");
+      /** The PRESERVED tables 0001 declares: the others arrive later, in 0003 and 0011. */
+      const LATER = ["provider_names", "provider_endpoints", "sync_holds"];
+      const KEPT = PRESERVED.filter((table) => !LATER.includes(table));
       const migration = (version: string): string =>
         readFileSync(new URL(`../src/db/migrations/${version}`, import.meta.url), "utf8");
 
@@ -367,6 +372,19 @@ describe.skipIf(!TEST_DATABASE_URL)("db", () => {
         expect(rows).toEqual([{ gas_fee: 30000n, fee: 2500n }]);
 
         await db.query(`TRUNCATE ${[...CHAIN_DERIVED, ...KEPT].join(", ")}`);
+      });
+    });
+
+    describe("0011_sync", () => {
+      it("takes a provider endpoint only as a bare origin", async () => {
+        await db.migrate();
+        const URL = "INSERT INTO provider_endpoints (provider_id, url) VALUES ($1, $2)";
+        await db.query(URL, [1, "https://provider-a.vorq.co"]);
+        await db.query(URL, [2, "http://127.0.0.1:8500"]);
+        for (const url of ["https://a.vorq.co/", "https://a.vorq.co/v1", "a.vorq.co", "ftp://a.vorq.co"]) {
+          await expect(db.query(URL, [3, url])).rejects.toThrow(/check constraint/);
+        }
+        await db.query("DELETE FROM provider_endpoints");
       });
     });
 
@@ -726,7 +744,9 @@ describe.skipIf(!TEST_DATABASE_URL)("db", () => {
       // `job_leases.expires_at` is a lease deadline, pruned by the next provider
       // poll, and bounded by the open book. `files.expires_at` *is* a residency
       // TTL, swept by `startFileSweep`, which also removes the object behind it.
-      expect(withExpiry).toEqual(["batches", "files", "job_leases", "jobs"]);
+      // `sync_holds.expires_at` is a hold's charge deadline, read at query time;
+      // the row is the wallet's record of the call and is never deleted.
+      expect(withExpiry).toEqual(["batches", "files", "job_leases", "jobs", "sync_holds"]);
     });
   });
 
