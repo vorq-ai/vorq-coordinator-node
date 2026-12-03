@@ -23,29 +23,64 @@ The deployment parameters a client or provider needs to sign.
 
 ### GET /evm/jobs
 
-The job book, filtered. With `free=N` it is also the provider's poll.
+The job book, filtered. It ignores leases; a provider polls with [`POST /evm/poll`](#post-evmpoll).
 
-**Auth:** public; with `free`, a sign-in by a registered provider operator · **Index-backed:** yes · **Paged:** yes
+**Auth:** public · **Index-backed:** yes · **Paged:** yes
 
 `state=Cancelled` matches every ended job: cancelled, expired, failed or reclaimed. `provider` matches the jobs claimed by that provider. `min_rate_in` and `min_rate_out` keep jobs at or above those rates; `posted_before` keeps jobs posted at or before that block. The default `order` is `oldest`, by posting block. An open job's posting block is the index block when the coordinator accepted the order; a claimed job's is the block of its claim.
 
 `state` and `ended_because` are as in [Job lifecycle](../concepts/job-lifecycle.md#states); an open job past `expires_at` reads as `3` / `5`. `provider_id`, `claimed_at`, `prompt_tok`, `cached_tok`, `completion_tok` and `rate_in_cached` are `"0"` until claimed or settled; the four usage fields are what settlement billed, after the contract's clamps. `gas_fee` is the relay gas fee in USD: the one an open order was quoted at, and the one the claim locked once claimed; the claim's relayer earns it when a claimed job settles, fails or is reclaimed. `fee` is the protocol fee in USD that settlement took on top of the charge, `"0"` for a job that did not settle.
 
-**Provider poll.** `free=N` needs a sign-in by a registered provider operator, `state=Open` and a `model` in the catalog. The node records the provider as live for that model with `N` free slots, leases it up to `N` of the oldest matching jobs it may claim (open bids, or designated to it) for `MATCH_LEASE_MS`, counting leases it already holds, and returns only the jobs it holds. Every open job is a [held order](../concepts/matching-and-leases.md#held-orders) that the provider's claim puts on chain. See [Matching and leases](../concepts/matching-and-leases.md). The provider id is resolved from the signed-in address on every poll. Without `free`, the sign-in is ignored.
-
 On a coordinator whose escrow has lost keys, open undesignated jobs accepted before its current key custody are left out of the book.
+
+**Errors:** `400` for a bad filter (`param` names it).
+
+### POST /evm/poll
+
+The provider's poll: every model it serves, in one request.
+
+**Auth:** sign-in by a registered provider operator · **Index-backed:** yes · **Body limit:** 32 KiB
+
+A missing sign-in answers `401` before the body is validated.
+
+**Request**
+
+```json
+{
+  "free": 7,
+  "models": [
+    { "model_id": 27, "free": 4, "min_rate_out": "1.35", "min_rate_in": "0.04" },
+    { "model_id": 28, "free": 3, "min_rate_out": "0.6" }
+  ]
+}
+```
+
+- `free`: the slots you can start now, over every model.
+- `models`: 1 to 64 entries, each `model_id` once and in the catalog. An entry's `free` is that model's share and the free slots recorded for it. `min_rate_out` and the optional `min_rate_in` are USD per 1M units; only jobs of that model at or above them are leased.
+
+For each model the node records you as live with that entry's `free`. It then leases you the oldest matching open jobs you may claim (open bids, or designated to you) for `MATCH_LEASE_MS`, model by model in request order. A model takes at most its `free` less what you already hold on it, and one poll hands out at most the top-level `free` (capped at 1000) new leases. Every open job is a [held order](../concepts/matching-and-leases.md#held-orders) that your claim puts on chain. See [Matching and leases](../concepts/matching-and-leases.md). The provider id is resolved from the signed-in address on every poll.
+
+**Response `200`**
+
+```json
+{ "jobs": [ … ], "capacity": 20, "as_of_block": 41234567 }
+```
+
+- `jobs`: every open job you hold on the models named, in the [`GET /evm/jobs`](#get-evmjobs) shape, ordered by posting block then `job_id`.
+- `capacity`: your effective capacity, as [`GET /evm/providers/{id}`](#get-evmprovidersid) reports it; `null` until the index holds your registration.
 
 **Errors**
 
 | Status | `code` | Cause |
 | --- | --- | --- |
-| `400` | `null` | A bad filter (`param` names it); `free` without `state=Open` or `model`; a model not in the catalog. |
-| `401` | `invalid_sign_in` | `free` without a valid sign-in. |
-| `403` | `not_registered` | `free` from an address that operates no registered provider. |
+| `400` | `null` | A malformed body, a `model_id` named twice (`param` is `models`), a bad floor (`param` names it, e.g. `models[0].min_rate_out`), or a model not in the catalog (`param` is `models[i].model_id`; nothing is recorded or leased). |
+| `401` | `invalid_sign_in` | No valid sign-in. |
+| `403` | `not_registered` | The signed-in address operates no registered provider. |
 
 ```sh
-curl -s "https://api.vorq.co/evm/jobs?state=Open&model=3&free=4" \
-  -H "sign-in-with-x: $SIWX"
+curl -s -X POST "https://api.vorq.co/evm/poll" \
+  -H "sign-in-with-x: $SIWX" -H 'content-type: application/json' \
+  -d '{"free": 4, "models": [{"model_id": 3, "free": 4, "min_rate_out": "0"}]}'
 ```
 
 ### GET /evm/jobs/summary

@@ -62,7 +62,7 @@ The same header works on every gated request until `expirationTime`. Sign a new 
 
 ## Providers
 
-A provider signs in with its operator key, the same way. The poll, `GET /evm/jobs?free=N`, needs the operator to be registered in the `ProviderRegistry`; find your id with the public `GET /evm/providers?operator=$ADDR`.
+A provider signs in with its operator key, the same way. The poll, `POST /evm/poll`, needs the operator to be registered in the `ProviderRegistry`; find your id with the public `GET /evm/providers?operator=$ADDR`.
 
 ## Troubleshooting
 

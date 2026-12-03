@@ -23,6 +23,7 @@ import {
   type HeldOrder,
 } from "../src/match/held.js";
 import { leaseOpenJobs } from "../src/match/lease.js";
+import { PAGE_MAX_LIMIT } from "../src/api/paging.js";
 
 /**
  * Held orders: every accepted order is an open `jobs` row off chain, carrying
@@ -147,9 +148,9 @@ describe.skipIf(!TEST_DATABASE_URL)("held orders", () => {
       leaseOpenJobs(tx, {
         providerId,
         free,
+        page: PAGE_MAX_LIMIT,
         leaseMs: 20_000,
-        filter: `${OPEN} AND model_id = $1`,
-        params: [MODEL.toString()],
+        offers: [{ free, filter: `${OPEN} AND model_id = $1`, params: [MODEL.toString()] }],
       }),
     );
 

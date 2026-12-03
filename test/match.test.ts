@@ -2,6 +2,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { openDb, type Db } from "../src/db/db.js";
 import { OPEN } from "../src/api/routes/jobs.js";
 import { leaseOpenJobs } from "../src/match/lease.js";
+import { PAGE_MAX_LIMIT } from "../src/api/paging.js";
 import { markAssigned, rankProviders, type MatchJob } from "../src/match/rank.js";
 import { planBatch, type PlanRequest } from "../src/match/plan.js";
 import { testConfig } from "./support/stub-chain.js";
@@ -166,9 +167,9 @@ describe.skipIf(!TEST_DATABASE_URL)("the matcher", () => {
       leaseOpenJobs(tx, {
         providerId: BigInt(providerId),
         free: BigInt(free),
+        page: PAGE_MAX_LIMIT,
         leaseMs: config.match.leaseMs,
-        filter: `${OPEN} AND model_id = $1${extra}`,
-        params: [String(MODEL), ...params],
+        offers: [{ free: BigInt(free), filter: `${OPEN} AND model_id = $1${extra}`, params: [String(MODEL), ...params] }],
       }),
     );
 
@@ -194,6 +195,79 @@ describe.skipIf(!TEST_DATABASE_URL)("the matcher", () => {
     expect(await poll(1, 2)).toBe(0);
     // One more slot free, one more job.
     expect(await poll(1, 3)).toBe(1);
+    expect(await leases()).toEqual(new Map([[1, 3]]));
+  });
+
+  it("hands one call at most its global free in new leases, in offer order, each offer within its own free", async () => {
+    for (let n = 1; n <= 4; n += 1) await seedJob(n);
+    for (let n = 5; n <= 8; n += 1) await seedJob(n, { model_id: 8 });
+    const offer = (model: number, free: number) => ({
+      free: BigInt(free),
+      filter: `${OPEN} AND model_id = $1`,
+      params: [String(model)],
+    });
+    const both = (free: number) =>
+      db.tx((tx) =>
+        leaseOpenJobs(tx, {
+          providerId: 1n,
+          free: BigInt(free),
+          page: PAGE_MAX_LIMIT,
+          leaseMs: config.match.leaseMs,
+          offers: [offer(MODEL, 3), offer(8, 3)],
+        }),
+      );
+
+    // Each model would take 3; the call as a whole takes 4, in offer order.
+    expect(await both(4)).toBe(4);
+    expect(await Promise.all([1, 2, 3, 4, 5, 6].map(leaseOf))).toEqual([1, 1, 1, null, 1, null]);
+    // Polled again before claiming: what it holds counts against its own model
+    // only, so the first model takes nothing and the second tops up to its 3.
+    expect(await both(4)).toBe(2);
+    expect(await Promise.all([4, 6, 7, 8].map(leaseOf))).toEqual([null, 1, 1, null]);
+    // Both models at their own free: nothing more, whatever the global free.
+    expect(await both(10)).toBe(0);
+  });
+
+  it("leases no more than the answer's page can still show beside what the call already holds", async () => {
+    for (let n = 1; n <= 6; n += 1) await seedJob(n);
+    const bounded = (free: number) =>
+      db.tx((tx) =>
+        leaseOpenJobs(tx, {
+          providerId: 1n,
+          free: BigInt(free),
+          page: 3,
+          leaseMs: config.match.leaseMs,
+          offers: [{ free: 10n, filter: `${OPEN} AND model_id = $1`, params: [String(MODEL)] }],
+        }),
+      );
+
+    expect(await poll(1, 2)).toBe(2);
+    // Holding 2, a page of 3 leaves room for 1, whatever `free` says.
+    expect(await bounded(10)).toBe(1);
+    expect(await bounded(10)).toBe(0);
+    expect(await leases()).toEqual(new Map([[1, 3]]));
+  });
+
+  it("counts what every offer holds against the page, not only the first offer's", async () => {
+    for (let n = 1; n <= 3; n += 1) await seedJob(n);
+    for (let n = 4; n <= 6; n += 1) await seedJob(n, { model_id: 8 });
+    await db.query(
+      "INSERT INTO job_leases (job_id, provider_id, expires_at) VALUES ($1, 1, now() + interval '10 seconds'), ($2, 1, now() + interval '10 seconds')",
+      [jobId(1), jobId(4)],
+    );
+    const offer = (model: number) => ({ free: 10n, filter: `${OPEN} AND model_id = $1`, params: [String(model)] });
+
+    // Holding 1 on each model, a page of 3 leaves room for 1 new lease.
+    const written = await db.tx((tx) =>
+      leaseOpenJobs(tx, {
+        providerId: 1n,
+        free: 10n,
+        page: 3,
+        leaseMs: config.match.leaseMs,
+        offers: [offer(MODEL), offer(8)],
+      }),
+    );
+    expect(written).toBe(1);
     expect(await leases()).toEqual(new Map([[1, 3]]));
   });
 

@@ -21,7 +21,7 @@ The header is the x402 Sign-In-With-X header (CAIP-122): an EIP-4361 message and
 
 | Route | Sign-in |
 | --- | --- |
-| `GET /evm/jobs` with `free=N` | a registered provider operator |
+| `POST /evm/poll` | a registered provider operator |
 | `POST /evm/ops` | any |
 | `PUT /evm/asks` | any |
 | `POST /v1/files`, `GET /v1/files/{id}`, `GET /v1/files/{id}/content` | any; files belong to the signed-in address |

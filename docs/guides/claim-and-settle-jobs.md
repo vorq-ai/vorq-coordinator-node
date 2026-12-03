@@ -18,13 +18,14 @@ Every op is an EIP-712 message signed by your provider wallet. Types and domains
 
 ## 1. Poll for jobs
 
-Ask for as many jobs as you have free slots for one model:
+Ask for as many jobs as you have free slots, for every model you serve in one request:
 
 ```sh
-curl -s "$VORQ/evm/jobs?state=Open&model=$MODEL_ID&free=4" -H "sign-in-with-x: $SIWX"
+curl -s -X POST "$VORQ/evm/poll" -H "sign-in-with-x: $SIWX" -H 'content-type: application/json' \
+  -d "{\"free\": 4, \"models\": [{\"model_id\": $MODEL_ID, \"free\": 4, \"min_rate_out\": \"0\"}]}"
 ```
 
-The coordinator leases you up to `free` of the oldest matching open orders (open bids, or orders designated to you) for 20 seconds by default, and returns only the ones you hold. An open order is held by the coordinator and is not on chain yet: your claim puts it there. Other pollers do not see them while the lease lasts. The poll also marks you as live with those free slots, which is what lets a `402` quote name you as a candidate. Poll at least every 15 seconds to stay live.
+The coordinator leases you up to each model's `free` of the oldest matching open orders (open bids, or orders designated to you), and at most the top-level `free` new ones per poll, for 20 seconds by default, and returns only the ones you hold. An open order is held by the coordinator and is not on chain yet: your claim puts it there. Other pollers do not see them while the lease lasts. The poll also marks you as live with those free slots, which is what lets a `402` quote name you as a candidate. Poll at least every 15 seconds to stay live.
 
 A lease is advisory. The chain decides every claim.
 

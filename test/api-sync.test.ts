@@ -388,6 +388,16 @@ describe.skipIf(!TEST_DATABASE_URL)("the sync tier", () => {
       expect(charged.statusCode).toBe(200);
       expect(charged.json()).toEqual({ id: first.id, charge: "0.0018", fee: "0.000018", released: "0.004242" });
     });
+
+    it("answers an exiting wallet that is also short of funds owner_exiting, not insufficient_funds", async () => {
+      chainState.balance = 6059n;
+      chainState.exitAt = 1_900_000_000n;
+      build();
+      const refused = await hold();
+      expect(refused.statusCode).toBe(409);
+      expect(refused.json().error.code).toBe("owner_exiting");
+      expect(await holdCount()).toBe(0n);
+    });
   });
 
   describe("a direct payment", () => {

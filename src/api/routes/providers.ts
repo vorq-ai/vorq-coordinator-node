@@ -28,14 +28,17 @@ export interface ProviderRow {
   active_jobs: bigint;
 }
 
+/**
+ * effectiveCap, in SQL and to the chain's formula, over `providers p`. Every
+ * input is load-bearing (R12): reputation scales it, the ceiling caps what may
+ * be requested, and the floor of 1 keeps a new provider claimable.
+ */
+export const EFFECTIVE_CAP = "GREATEST(1, p.reputation * LEAST(p.capacity_requested, p.capacity_ceiling) / 1000)";
+
 const PROVIDER_QUERY = `
   SELECT p.provider_id, n.name, e.url AS endpoint, p.operator, p.box_key, p.evidence::text AS evidence,
          p.listed, p.reputation, p.allow_all_models, p.allowed_models,
-         -- effectiveCap, in SQL and to the chain's formula. Every input is
-         -- load-bearing (R12): reputation scales it, the ceiling caps what may
-         -- be requested, and the floor of 1 keeps a new provider claimable.
-         GREATEST(1, p.reputation * LEAST(p.capacity_requested, p.capacity_ceiling) / 1000)
-           AS capacity,
+         ${EFFECTIVE_CAP} AS capacity,
          -- Matches the chain's activeJobs while Plan 1 defers slot leasing.
          (SELECT count(*) FROM jobs j WHERE j.provider_id = p.provider_id AND j.state = 1)
            AS active_jobs

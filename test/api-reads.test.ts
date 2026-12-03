@@ -122,7 +122,6 @@ const GATED_ROUTES = [
   // Inlined rather than `hex(OWNER)`: both are defined below this constant, and
   // this list is only read inside a test body, so the literal is the small fix.
   `/evm/jobs/summary?owner=0x${"aa".repeat(20)}`,
-  "/evm/jobs?state=Open&model=7&free=1",
 ];
 
 // ---------------------------------------------------------------------------
@@ -216,6 +215,14 @@ describe("readiness gate", () => {
       expect(res.headers["x-vorq-retryable"], url).toBe("true");
       expect(res.headers["x-request-id"], url).toMatch(/^req_[0-9a-f]{16}$/);
     }
+  });
+
+  it("answers the provider poll 503 before its sign-in", async () => {
+    const server = await withStatus(trailing);
+
+    const res = await server.inject({ method: "POST", url: "/evm/poll", payload: {} });
+    expect(res.statusCode).toBe(503);
+    expect(res.json().error.type).toBe("not_ready");
   });
 
   it("keeps /healthz and /readyz answering while the index catches up", async () => {
@@ -900,14 +907,22 @@ describe.skipIf(!TEST_DATABASE_URL)("read API", () => {
     });
   });
 
-  describe("GET /evm/jobs as the provider poll (free=)", () => {
+  describe("POST /evm/poll", () => {
     /** Provider 1, operated by {@link SIGNER}, signed in. */
-    const providerToken = async () => {
-      await seedProvider({ provider_id: 1, operator: bytesOf(SIGNER) });
+    const providerToken = async (overrides: Record<string, unknown> = {}) => {
+      await seedProvider({ provider_id: 1, operator: bytesOf(SIGNER), ...overrides });
       return { token: await signIn(SIGNER, { chainId: ADDRESSES.chainId }) };
     };
-    const poll = async (url: string, token: Record<string, string>) =>
-      app.inject({ method: "GET", url, headers: token });
+    const poll = async (payload: unknown, token: Record<string, string>, server: FastifyInstance = app) =>
+      server.inject({ method: "POST", url: "/evm/poll", headers: token, payload: payload as object });
+    /** One model's entry, at a floor every seeded job clears. */
+    const entry = (modelId: number, free: number, extra: Record<string, unknown> = {}) => ({
+      model_id: modelId,
+      free,
+      min_rate_out: "0",
+      ...extra,
+    });
+    const body = (free: number, ...models: unknown[]) => ({ free, models });
     const lease = (jobId: Buffer, providerId: number, live = true) =>
       db.query(
         "INSERT INTO job_leases (job_id, provider_id, expires_at) VALUES ($1, $2, now() + $3::interval)",
@@ -926,45 +941,64 @@ describe.skipIf(!TEST_DATABASE_URL)("read API", () => {
         "SELECT free_slots, seen_at, last_assigned_at FROM provider_presence WHERE provider_id = 1 AND model_id = 7",
       );
 
-    it("needs a sign-in", async () => {
-      const res = await get("/evm/jobs?state=Open&model=7&free=1");
-      expect(res.statusCode).toBe(401);
+    it("needs a sign-in, asked before the body is read", async () => {
+      for (const payload of [body(1, entry(7, 1)), { nonsense: true }]) {
+        const res = await app.inject({ method: "POST", url: "/evm/poll", payload });
+        expect(res.statusCode).toBe(401);
+      }
     });
 
     it("refuses a signer that operates no provider: only a provider has leases", async () => {
       const client = privateKeyToAccount(generatePrivateKey());
       const token = await signIn(client, { chainId: ADDRESSES.chainId });
-      const res = await poll("/evm/jobs?state=Open&model=7&free=1", token);
+      // Model 7 is not in the catalog either: the 403 is decided first.
+      const res = await poll(body(1, entry(7, 1)), token);
       expect(res.statusCode).toBe(403);
       expect(res.json().error.code).toBe("not_registered");
     });
 
-    it("needs state=Open and model, and names the one that is missing", async () => {
-      const { token } = await providerToken();
-      expect((await poll("/evm/jobs?model=7&free=1", token)).json().error.param).toBe("state");
-      expect((await poll("/evm/jobs?state=Claimed&model=7&free=1", token)).json().error.param).toBe("state");
-      expect((await poll("/evm/jobs?state=Open&free=1", token)).json().error.param).toBe("model");
+    it("refuses a malformed body, a model named twice and a bad floor, naming the field, before the registry", async () => {
+      // No provider is seeded: each of these is refused before `not_registered`.
+      const token = await signIn(SIGNER, { chainId: ADDRESSES.chainId });
+      for (const [payload, param] of [
+        [{ models: [entry(7, 1)] }, "free"],
+        [body(1), "models"],
+        [body(1, ...Array.from({ length: 65 }, (_, i) => entry(i + 1, 1))), "models"],
+        [body(1, { model_id: 7, free: 1 }), "models[0].min_rate_out"],
+        [body(1, entry(7, 1, { min_rate_in: "one" })), "models[0].min_rate_in"],
+        [body(1, entry(7, 1), entry(8, 1), entry(7, 2)), "models"],
+        [body(1, entry(7, 1), entry(8, 1, { min_rate_in: "0.0000001" })), "models[1].min_rate_in"],
+        [body(1, entry(7, 1, { min_rate_out: formatUsd(UINT128_MAX + 1n, 6) })), "models[0].min_rate_out"],
+      ] as const) {
+        const res = await poll(payload, token);
+        expect(res.statusCode, param).toBe(400);
+        expect(res.json().error.param, param).toBe(param);
+      }
     });
 
-    it("refuses a model the catalog does not carry, so presence is bounded by providers x models", async () => {
-      const { token } = await providerToken();
-      const res = await poll("/evm/jobs?state=Open&model=4000000000&free=1", token);
-      expect(res.statusCode).toBe(400);
-      expect(res.json().error.param).toBe("model");
-      const { rows } = await db.query("SELECT 1 FROM provider_presence");
-      expect(rows).toEqual([]);
-    });
-
-    it("records the caller's presence: free slots and freshness, never the cursor", async () => {
+    it("refuses the whole poll when one model is outside the catalog, naming it, and writes no presence", async () => {
       const { token } = await providerToken();
       await seedModel(7);
+      await seedJob({ job_id: bytes(0x11) });
+
+      const res = await poll(body(2, entry(7, 1), entry(4_000_000_000, 1)), token);
+      expect(res.statusCode).toBe(400);
+      expect(res.json().error.param).toBe("models[1].model_id");
+      expect((await db.query("SELECT 1 FROM provider_presence")).rows).toEqual([]);
+      expect(await leases()).toEqual([]);
+    });
+
+    it("records the caller's presence per model: free slots and freshness, never the cursor", async () => {
+      const { token } = await providerToken();
+      await seedModel(7);
+      await seedModel(8);
       await db.query(
         "INSERT INTO provider_presence (provider_id, model_id, free_slots, seen_at, last_assigned_at)" +
           " VALUES (1, 7, 0, now() - interval '1 minute', now() - interval '1 minute')",
       );
 
       const res = await poll(
-        `/evm/jobs?state=Open&model=7&free=3&min_rate_in=${FLOOR_USD}&min_rate_out=${FLOOR_USD}`,
+        body(5, entry(7, 3, { min_rate_in: FLOOR_USD, min_rate_out: FLOOR_USD }), entry(8, 2)),
         token,
       );
       expect(res.statusCode).toBe(200);
@@ -972,8 +1006,12 @@ describe.skipIf(!TEST_DATABASE_URL)("read API", () => {
       expect(first?.free_slots).toBe(3n);
       expect(Date.now() - (first?.seen_at.getTime() ?? 0)).toBeLessThan(10_000);
       expect(Date.now() - (first?.last_assigned_at?.getTime() ?? 0)).toBeGreaterThan(50_000);
+      const other = await db.query<{ free_slots: bigint }>(
+        "SELECT free_slots FROM provider_presence WHERE provider_id = 1 AND model_id = 8",
+      );
+      expect(other.rows[0]?.free_slots).toBe(2n);
 
-      await poll("/evm/jobs?state=Open&model=7&free=0", token);
+      await poll(body(0, entry(7, 0)), token);
       expect((await presence()).rows[0]?.free_slots).toBe(0n);
     });
 
@@ -987,7 +1025,7 @@ describe.skipIf(!TEST_DATABASE_URL)("read API", () => {
       await seedJob({ job_id: first, posted_block: 11 });
       await seedJob({ job_id: second, posted_block: 12 });
 
-      const res = await poll("/evm/jobs?state=Open&model=7&free=2", token);
+      const res = await poll(body(2, entry(7, 2)), token);
 
       expect(res.statusCode).toBe(200);
       expect(jobIds(res)).toEqual([hex(first), hex(second)]);
@@ -1021,18 +1059,15 @@ describe.skipIf(!TEST_DATABASE_URL)("read API", () => {
       expect(await leases()).toEqual([[hex(first), 1], [hex(second), 1]]);
 
       // Polled again before claiming: the same two, and nothing more taken.
-      expect(jobIds(await poll("/evm/jobs?state=Open&model=7&free=2", token))).toEqual([
-        hex(first),
-        hex(second),
-      ]);
+      expect(jobIds(await poll(body(2, entry(7, 2)), token))).toEqual([hex(first), hex(second)]);
       // The next provider gets what is left, and only that.
       await seedProvider({ provider_id: 2, operator: bytesOf(OTHER) });
       const other = await signIn(OTHER, { chainId: ADDRESSES.chainId });
-      expect(jobIds(await poll("/evm/jobs?state=Open&model=7&free=5", other))).toEqual([hex(third)]);
+      expect(jobIds(await poll(body(5, entry(7, 5)), other))).toEqual([hex(third)]);
       expect(await leases()).toEqual([[hex(first), 1], [hex(second), 1], [hex(third), 2]]);
     });
 
-    it("leases nothing the caller may not take, and answers only its own live leases", async () => {
+    it("leases nothing the caller may not take, and answers only its own live leases on the models named", async () => {
       const { token } = await providerToken();
       await seedModel(7);
       const mine = bytes(0x11);
@@ -1055,7 +1090,7 @@ describe.skipIf(!TEST_DATABASE_URL)("read API", () => {
       await lease(claimed, 1);
       await lease(otherModel, 1);
 
-      const res = await poll("/evm/jobs?state=Open&model=7&free=10&min_rate_out=0.09", token);
+      const res = await poll(body(10, entry(7, 10, { min_rate_out: "0.09" })), token);
 
       // `mine` was held already; `lapsed` was free to take; the rest were not.
       expect(jobIds(res)).toEqual([hex(mine), hex(lapsed)]);
@@ -1068,18 +1103,135 @@ describe.skipIf(!TEST_DATABASE_URL)("read API", () => {
       ]);
     });
 
-    it("leaves the public book sign-in-blind: without free the same URL lists every open job", async () => {
+    it("hands one poll at most its global free in new leases, earlier models first, answered in book order", async () => {
+      const { token } = await providerToken();
+      await seedModel(7);
+      await seedModel(8);
+      for (const [fill, model, block] of [
+        [0x11, 7, 11],
+        [0x12, 7, 12],
+        [0x13, 7, 13],
+        [0x21, 8, 10],
+        [0x22, 8, 14],
+        [0x23, 8, 15],
+      ] as const) {
+        await seedJob({ job_id: bytes(fill), model_id: model, posted_block: block });
+      }
+
+      // Each model would take 3; the poll as a whole takes 4, in request order.
+      const res = await poll(body(4, entry(7, 3), entry(8, 3)), token);
+      expect(res.statusCode).toBe(200);
+      expect(jobIds(res)).toEqual([hex(bytes(0x21)), hex(bytes(0x11)), hex(bytes(0x12)), hex(bytes(0x13))]);
+      expect((await leases()).length).toBe(4);
+
+      // Polled again before claiming: each model tops up to its own free and never past it.
+      expect(jobIds(await poll(body(4, entry(7, 3), entry(8, 3)), token)).length).toBe(6);
+      expect(jobIds(await poll(body(4, entry(7, 3), entry(8, 3)), token)).length).toBe(6);
+      expect((await leases()).length).toBe(6);
+    });
+
+    it("does not let a lease the answer hides use up the poll: a raised floor still leases a qualifying job", async () => {
+      const { token } = await providerToken();
+      await seedModel(7);
+      const cheap = bytes(0x11);
+      const qualifying = bytes(0x12);
+      await seedJob({ job_id: cheap, rate_out: 50000, posted_block: 11 });
+      await seedJob({ job_id: qualifying, rate_out: 90000, posted_block: 12 });
+      await lease(cheap, 1);
+
+      const res = await poll(body(1, entry(7, 1, { min_rate_out: "0.09" })), token);
+      expect(jobIds(res)).toEqual([hex(qualifying)]);
+      expect(await leases()).toEqual([[hex(cheap), 1], [hex(qualifying), 1]]);
+    });
+
+    it("does not let a lease held on one model starve another", async () => {
+      const { token } = await providerToken();
+      await seedModel(7);
+      await seedModel(8);
+      const skipped = bytes(0x11);
+      const other = bytes(0x21);
+      await seedJob({ job_id: skipped, model_id: 7, posted_block: 11 });
+      await seedJob({ job_id: other, model_id: 8, posted_block: 12 });
+      await lease(skipped, 1);
+
+      const res = await poll(body(1, entry(7, 1), entry(8, 1)), token);
+      expect(jobIds(res)).toEqual([hex(skipped), hex(other)]);
+      expect(await leases()).toEqual([[hex(skipped), 1], [hex(other), 1]]);
+    });
+
+    it("applies each model's floors to that model only", async () => {
+      const { token } = await providerToken();
+      await seedModel(7);
+      await seedModel(8);
+      await seedJob({ job_id: bytes(0x11), model_id: 7, rate_out: 90000 });
+      await seedJob({ job_id: bytes(0x21), model_id: 8, rate_out: 50000, rate_in: 10000 });
+      await seedJob({ job_id: bytes(0x22), model_id: 8, rate_out: 60000, rate_in: 10000 });
+
+      const res = await poll(
+        body(10, entry(7, 5, { min_rate_out: "0.09" }), entry(8, 5, { min_rate_out: "0.06", min_rate_in: "0.01" })),
+        token,
+      );
+      expect(jobIds(res)).toEqual([hex(bytes(0x11)), hex(bytes(0x22))]);
+      expect(await leases()).toEqual([[hex(bytes(0x11)), 1], [hex(bytes(0x22)), 1]]);
+    });
+
+    it("answers the caller's effective capacity", async () => {
+      const { token } = await providerToken({ reputation: 500, capacity_requested: 40, capacity_ceiling: 30 });
+      await seedModel(7);
+
+      const res = await poll(body(1, entry(7, 1)), token);
+      expect(res.statusCode).toBe(200);
+      expect(res.json().capacity).toBe(15);
+      const directory = await get("/evm/providers/1");
+      expect(directory.json().capacity).toBe(15);
+    });
+
+    it("answers capacity null while the projection has no row for a registered operator", async () => {
+      await seedModel(7);
+      await seedJob({ job_id: bytes(0x11) });
+      const nodeConfig = config({ blockTimeMs: 60_000 });
+      const server = buildApp({
+        db,
+        indexer: stubIndexer(async () => ready(4242n)),
+        config: nodeConfig,
+        chain: stubChain(nodeConfig, { views: { idOf: 9 } }).chain,
+      });
+      try {
+        const token = await signIn(SIGNER, { chainId: ADDRESSES.chainId });
+        const res = await poll(body(1, entry(7, 1)), token, server);
+        expect(res.statusCode).toBe(200);
+        expect(res.json().capacity).toBeNull();
+        expect(jobIds(res)).toEqual([hex(bytes(0x11))]);
+        expect(await leases()).toEqual([[hex(bytes(0x11)), 9]]);
+      } finally {
+        await server.close();
+      }
+    });
+
+    it("leaves the public book sign-in-blind: the listing ignores leases", async () => {
       const { token } = await providerToken();
       await seedModel(7);
       await seedJob({ job_id: bytes(0x11) });
       await seedJob({ job_id: bytes(0x12) });
-      await poll("/evm/jobs?state=Open&model=7&free=1", token);
+      await poll(body(1, entry(7, 1)), token);
+      expect((await leases()).length).toBe(1);
 
       const anonymous = await get("/evm/jobs?state=Open&model=7");
-      const asClient = await poll("/evm/jobs?state=Open&model=7", token);
+      const asProvider = await app.inject({ method: "GET", url: "/evm/jobs?state=Open&model=7", headers: token });
 
       expect(jobIds(anonymous)).toEqual([hex(bytes(0x11)), hex(bytes(0x12))]);
-      expect(jobIds(asClient)).toEqual(jobIds(anonymous));
+      expect(jobIds(asProvider)).toEqual(jobIds(anonymous));
+    });
+
+    it("no longer reads a free parameter on the listing", async () => {
+      const { token } = await providerToken();
+      await seedModel(7);
+      await seedJob({ job_id: bytes(0x11) });
+
+      const res = await app.inject({ method: "GET", url: "/evm/jobs?state=Open&model=7&free=1", headers: token });
+      expect(jobIds(res)).toEqual([hex(bytes(0x11))]);
+      expect(await leases()).toEqual([]);
+      expect((await db.query("SELECT 1 FROM provider_presence")).rows).toEqual([]);
     });
   });
 

@@ -1,4 +1,5 @@
 import { Type } from "typebox";
+import { MAX_QUOTES } from "../../asks/push.js";
 import { orphanBookFilter, POSTING_KNOWN } from "../../escrow/orphans.js";
 import type { KeyEpochStart } from "../../escrow/release.js";
 import { chainParams, type Chain, type ChainParams } from "../../chain/client.js";
@@ -13,7 +14,7 @@ import {
   type RouteDeps,
 } from "../deps.js";
 import { ApiError, badRequest } from "../errors.js";
-import { budgeted, pageOf, Paging } from "../paging.js";
+import { budgeted, PAGE_MAX_LIMIT, pageOf, Paging } from "../paging.js";
 import {
   Address,
   AsOfBlock,
@@ -33,6 +34,7 @@ import { usdParam } from "../usd.js";
 import { formatUsd } from "../../money.js";
 import { leaseOpenJobs } from "../../match/lease.js";
 import { upsertPresence } from "../../match/rank.js";
+import { EFFECTIVE_CAP } from "./providers.js";
 
 /**
  * The job book: the chain-shaped listing and detail, and the client-shaped view.
@@ -289,15 +291,24 @@ const JobsQuery = Type.Object({
   min_rate_in: Type.Optional(Usd()),
   min_rate_out: Type.Optional(Usd()),
   posted_before: Type.Optional(Uint32({ description: "Posted at or before this block." })),
-  free: Type.Optional(
-    Uint32({
-      description:
-        "The provider poll: lease up to this many open jobs to the signed-in provider operator. " +
-        "Needs a sign-in by a registered operator, `state=Open` and `model`.",
-    }),
-  ),
   ...Paging,
 });
+
+const PollBody = Type.Object({
+  free: Uint32({ description: "Slots the caller can start now, over every model: the most new leases this poll hands out." }),
+  models: Type.Array(
+    Type.Object({
+      model_id: Uint32(),
+      free: Uint32({ description: "This model's share of `free`, and its presence value." }),
+      min_rate_out: Usd({ description: "Lease only bids paying at least this per 1M output units, in USD." }),
+      min_rate_in: Type.Optional(Usd({ description: "Lease only bids paying at least this per 1M input units, in USD." })),
+    }),
+    { minItems: 1, maxItems: MAX_QUOTES },
+  ),
+});
+
+/** One poll body: about 64 entries of four short fields. */
+const MAX_POLL_BYTES = 32 * 1024;
 
 /**
  * @param keyEpochStart when this node's custody of its key material began, or
@@ -320,28 +331,19 @@ export function jobRoutes(
   const configOf = (chain: Chain): ChainParams =>
     (params ??= chainParams(chain, deps.config.addresses));
 
-  // The poll's sign-in gate: `free` is the only parameter that makes this
-  // listing anybody's in particular, so only a request carrying it is gated.
-  const pollGate = signInGate(deps);
-
   gated.get(
     "/evm/jobs",
     {
-      onRequest: async (request) => {
-        if ((request.query as Record<string, unknown>).free !== undefined) await pollGate(request);
-      },
       schema: {
         tags: ["jobs"],
         summary: "The job book",
         description:
           "Ordered `posted_block, job_id` (or newest first), so filters — not deep paging — are how " +
-          "a caller reaches the bids it can act on. With `free`, the provider poll: the same call " +
-          "leases matching open jobs to the caller and is its liveness heartbeat.",
-        security: SIGN_IN,
+          "a caller reaches the bids it can act on.",
         querystring: JobsQuery,
         response: {
           200: Type.Object({ jobs: Type.Array(EvmJob), as_of_block: AsOfBlock }),
-          ...errors(400, 401, 403, 503),
+          ...errors(400, 503),
         },
       },
     },
@@ -447,68 +449,6 @@ export function jobRoutes(
     const orphans = orphanBookFilter(deps.config.escrow.mode, keyEpochStart(), OPEN, bind);
     if (orphans !== null) where.push(orphans);
 
-    /**
-     * The provider poll. `free` turns the open book into **this provider's**
-     * assignments: a work queue with a visibility timeout, where the caller
-     * states what it will accept (`model`, the floors above) and how much it
-     * can start (`free`), and the node hands it the oldest open jobs that pass,
-     * for `MATCH_LEASE_MS`, then answers only what the caller holds. Nobody
-     * else sees those rows on their poll until the lease lapses; the chain
-     * still decides every claim.
-     *
-     * Every open job is a **held order** — an order this node accepted and no
-     * provider has claimed yet, kept as an open row off chain
-     * (`match/held.ts`). The claim the daemon signs puts it on chain.
-     *
-     * The same call is the heartbeat: it records the caller's presence for the
-     * model — free slots and freshness, never the floors, which are used here
-     * and discarded — so a daemon that stops polling stops being named on a
-     * challenge one liveness window later.
-     *
-     * **The one door that reads identity from the sign-in.** Every other
-     * provider door takes its identity from an operator signature, and R14 keeps
-     * the sign-in a transport gate. Here there is nothing to sign — a poll
-     * authorises nothing — so the signed-in address is the only identity there
-     * is, resolved to its registry id on every poll. An address that resolves to
-     * none is refused: nobody leases to an id that does not exist. Without
-     * `free` the book stays sign-in-blind: the same URL is the public listing for
-     * every other reader.
-     */
-    const freeSlots = request.query.free;
-    if (freeSlots !== undefined) {
-      const providerId = await resolveProviderId(deps, signerOf(request));
-      if (providerId === 0n) {
-        throw new ApiError(
-          403,
-          "authentication",
-          "the signed-in address is not a registered provider operator: leases are held by registry id",
-          null,
-          "not_registered",
-        );
-      }
-      if (state !== "Open") throw badRequest("free needs state=Open", "state");
-      if (model === undefined) throw badRequest("free needs model", "model");
-      // The catalog bounds the presence table at providers x models. Without
-      // this one registered provider could write a row per uint32.
-      const known = await db.query("SELECT 1 FROM models WHERE model_id = $1", [model.toString()]);
-      if (known.rows.length === 0) throw badRequest("model is not in the catalog", "model");
-
-      await db.tx(async (tx) => {
-        await upsertPresence(tx, { providerId, modelId: BigInt(model), freeSlots: BigInt(freeSlots) });
-        await leaseOpenJobs(tx, {
-          providerId,
-          free: BigInt(freeSlots),
-          leaseMs: deps.config.match.leaseMs,
-          filter: where.join(" AND "),
-          params,
-        });
-      });
-      where.push(
-        "job_id IN (SELECT job_id FROM job_leases" +
-          ` WHERE provider_id = ${bind(providerId.toString())} AND expires_at > now())`,
-      );
-    }
-
     // A total order, which is what makes paging over it stable: `posted_block`
     // alone ties for every job posted in the same block.
     const page = pageOf(request.query);
@@ -521,6 +461,152 @@ export function jobRoutes(
     );
 
     return { jobs: budgeted(rows, page, reply, (row) => evmJob(row, decimals)), as_of_block: asOf };
+    },
+  );
+
+  /**
+   * The provider poll: the open book as **this provider's** assignments. A work
+   * queue with a visibility timeout, where the caller states what it will
+   * accept (per model, its floors) and how much it can start (`free`, overall
+   * and per model), and the node hands it the oldest open jobs that pass, for
+   * `MATCH_LEASE_MS`, then answers only what the caller holds. Nobody else sees
+   * those rows on their poll until the lease lapses; the chain still decides
+   * every claim.
+   *
+   * Every open job is a **held order** — an order this node accepted and no
+   * provider has claimed yet, kept as an open row off chain
+   * (`match/held.ts`). The claim the daemon signs puts it on chain.
+   *
+   * The same call is the heartbeat: it records the caller's presence for each
+   * model — free slots and freshness, never the floors, which are used here
+   * and discarded — so a daemon that stops polling stops being named on a
+   * challenge one liveness window later.
+   *
+   * **The one door that reads identity from the sign-in.** Every other
+   * provider door takes its identity from an operator signature, and R14 keeps
+   * the sign-in a transport gate. Here there is nothing to sign — a poll
+   * authorises nothing — so the signed-in address is the only identity there
+   * is, resolved to its registry id on every poll. An address that resolves to
+   * none is refused: nobody leases to an id that does not exist.
+   */
+  gated.post(
+    "/evm/poll",
+    {
+      bodyLimit: MAX_POLL_BYTES,
+      onRequest: signInGate(deps),
+      schema: {
+        tags: ["jobs"],
+        summary: "The provider poll",
+        description:
+          "Leases matching open jobs to the signed-in provider, per model and within the overall `free`, " +
+          "and answers every open job it holds on the models named, ordered `posted_block, job_id`. " +
+          "Also the provider's liveness heartbeat, per model.",
+        security: SIGN_IN,
+        body: PollBody,
+        response: {
+          200: Type.Object({
+            jobs: Type.Array(EvmJob),
+            capacity: Nullable(
+              Int("The caller's effective capacity, as `GET /evm/providers/{id}`; `null` until the index holds it."),
+            ),
+            as_of_block: AsOfBlock,
+          }),
+          ...errors(400, 401, 403, 413, 503),
+        },
+      },
+    },
+    async (request, reply) => {
+    const seen = new Set<number>();
+    for (const entry of request.body.models) {
+      if (seen.has(entry.model_id)) throw badRequest(`model_id ${entry.model_id} is named twice`, "models");
+      seen.add(entry.model_id);
+    }
+    const offers = request.body.models.map((entry, i) => ({
+      modelId: BigInt(entry.model_id),
+      free: BigInt(entry.free),
+      minRateOut: usdParam(entry.min_rate_out, decimals, `models[${i}].min_rate_out`, true),
+      minRateIn:
+        entry.min_rate_in === undefined
+          ? null
+          : usdParam(entry.min_rate_in, decimals, `models[${i}].min_rate_in`, true),
+    }));
+
+    const [providerId, known, asOf] = await Promise.all([
+      resolveProviderId(deps, signerOf(request)),
+      db.query<{ model_id: bigint }>("SELECT model_id FROM models WHERE model_id = ANY($1::bigint[])", [
+        offers.map((offer) => offer.modelId.toString()),
+      ]),
+      asOfBlock(),
+    ]);
+    if (providerId === 0n) {
+      throw new ApiError(
+        403,
+        "authentication",
+        "the signed-in address is not a registered provider operator: leases are held by registry id",
+        null,
+        "not_registered",
+      );
+    }
+    // The catalog bounds the presence table at providers x models. Without
+    // this one registered provider could write a row per uint32.
+    const catalog = new Set(known.rows.map((row) => row.model_id));
+    const missing = offers.findIndex((offer) => !catalog.has(offer.modelId));
+    if (missing !== -1) {
+      throw badRequest(`models[${missing}].model_id is not in the catalog`, `models[${missing}].model_id`);
+    }
+
+    // The open book as the list advertises it, then one model and its floors,
+    // each bound into the caller's own parameter list.
+    const epoch = keyEpochStart();
+    const bookOf = (bind: (value: unknown) => string): string => {
+      const orphans = orphanBookFilter(deps.config.escrow.mode, epoch, OPEN, bind);
+      return orphans === null ? OPEN : `${OPEN} AND ${orphans}`;
+    };
+    const termsOf = (offer: (typeof offers)[number], bind: (value: unknown) => string): string => {
+      const terms = [`model_id = ${bind(offer.modelId)}`, `rate_out >= ${bind(offer.minRateOut.toString())}`];
+      if (offer.minRateIn !== null) terms.push(`rate_in >= ${bind(offer.minRateIn.toString())}`);
+      return `(${terms.join(" AND ")})`;
+    };
+
+    await db.tx(async (tx) => {
+      for (const offer of offers) {
+        await upsertPresence(tx, { providerId, modelId: offer.modelId, freeSlots: offer.free });
+      }
+      await leaseOpenJobs(tx, {
+        providerId,
+        free: BigInt(request.body.free),
+        page: PAGE_MAX_LIMIT,
+        leaseMs: deps.config.match.leaseMs,
+        offers: offers.map((offer) => {
+          const params: unknown[] = [];
+          const bind = (value: unknown): string => `$${params.push(value)}`;
+          return { free: offer.free, filter: `${bookOf(bind)} AND ${termsOf(offer, bind)}`, params };
+        }),
+      });
+    });
+
+    const params: unknown[] = [];
+    const bind = (value: unknown): string => `$${params.push(value)}`;
+    const page = { limit: PAGE_MAX_LIMIT, offset: 0 };
+    const [{ rows }, cap] = await Promise.all([
+      db.query<JobRow>(
+        `SELECT ${JOB_COLUMNS} FROM jobs WHERE ${bookOf(bind)}` +
+          " AND job_id IN (SELECT job_id FROM job_leases" +
+          ` WHERE provider_id = ${bind(providerId.toString())} AND expires_at > now())` +
+          ` AND (${offers.map((offer) => termsOf(offer, bind)).join(" OR ")})` +
+          ` ORDER BY posted_block, job_id LIMIT ${bind(page.limit)}`,
+        params,
+      ),
+      db.query<{ capacity: bigint }>(`SELECT ${EFFECTIVE_CAP} AS capacity FROM providers p WHERE p.provider_id = $1`, [
+        providerId.toString(),
+      ]),
+    ]);
+
+    return {
+      jobs: budgeted(rows, page, reply, (row) => evmJob(row, decimals)),
+      capacity: cap.rows[0]?.capacity ?? null,
+      as_of_block: asOf,
+    };
     },
   );
 

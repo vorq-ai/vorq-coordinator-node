@@ -13,7 +13,7 @@ The coordinator never signs on anyone's behalf. It holds no key that can sign an
 ## Who talks to it
 
 - **Clients** read the catalog and prices, post signed orders under `/v1/jobs`, upload large payloads and batch inputs under `/v1/files` and `/v1/batches`, and poll their jobs.
-- **Providers** poll the job book under `/evm/jobs`, relay signed claims and settlements through `/evm/ops`, publish prices through `/evm/asks` and, for open bids, fetch the payload key from the escrow.
+- **Providers** poll the job book through `/evm/poll`, relay signed claims and settlements through `/evm/ops`, publish prices through `/evm/asks` and, for open bids, fetch the payload key from the escrow.
 - **Operators** run the coordinator: Postgres, an RPC endpoint, an object store and a funded relayer account.
 
 The [Python](/docs/python) and [JavaScript](/docs/js) SDKs and the [provider daemon](/docs/provider) wrap this API. These pages are for calling it directly and for running your own node.

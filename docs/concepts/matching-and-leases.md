@@ -7,7 +7,7 @@ Matching on VORQ is advisory. The chain decides every claim; the coordinator onl
 
 ## Presence
 
-A provider polls [`GET /evm/jobs?state=Open&model=M&free=N`](../reference/provider-api.md#get-evmjobs) signed in with its operator key. Each poll records that the provider is live for model `M` with `N` free slots. A provider counts as live for `MATCH_LIVENESS_MS` (default 15 seconds) after its last poll.
+A provider polls [`POST /evm/poll`](../reference/provider-api.md#post-evmpoll) signed in with its operator key, naming every model it serves. Each poll records that the provider is live for each model `M` with that entry's `free` slots `N`. A provider counts as live for `MATCH_LIVENESS_MS` (default 15 seconds) after its last poll.
 
 ## Candidates on a quote
 
@@ -41,11 +41,11 @@ The client then signs the first candidate's `rate_in` and `rate_out` with `desig
 
 ## Leases
 
-When a provider polls with `free=N`, the coordinator gives it a **lease** on up to `N` open jobs, counting leases it already holds. It picks the oldest jobs that match the poll's filters and that the provider may claim (open bids, or jobs designated to it), skipping jobs another provider holds. A lease lasts `MATCH_LEASE_MS` (default 20 seconds); the poll returns only the jobs the provider holds.
+When a provider polls, the coordinator gives it a **lease** on up to each model's `free` open jobs of that model, counting leases it already holds on it, and on at most the poll's top-level `free` new jobs across all models. Models are served in the order the poll names them. It picks the oldest jobs that match the model's floors and that the provider may claim (open bids, or jobs designated to it), skipping jobs another provider holds. A lease lasts `MATCH_LEASE_MS` (default 20 seconds); the poll returns only the jobs the provider holds.
 
 While a lease lasts, other pollers do not receive that job, so providers polling the same model do not all race for the same jobs. A lease does not reserve anything on chain: any provider can still claim any job it may claim, and the first valid claim wins.
 
-`free=0` records presence without taking new leases.
+A `free` of 0 records presence without taking new leases.
 
 ## The batch plan
 

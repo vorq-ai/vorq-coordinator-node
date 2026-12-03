@@ -47,4 +47,4 @@ Applied in this order. The first that fails answers `401` with `code: "invalid_s
 
 ## Providers
 
-The provider poll, `GET /evm/jobs?free=N`, resolves the signed-in address to its `ProviderRegistry` id on every request and answers `403 not_registered` when there is none. To look up the id at startup, call `GET /evm/providers?operator=<address>` (public).
+The provider poll, `POST /evm/poll`, resolves the signed-in address to its `ProviderRegistry` id on every request and answers `403 not_registered` when there is none. To look up the id at startup, call `GET /evm/providers?operator=<address>` (public).

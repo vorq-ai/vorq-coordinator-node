@@ -28,7 +28,7 @@ import {
   type RouteDeps,
 } from "../deps.js";
 import { ApiError, badRequest, errorBody, isRetryable } from "../errors.js";
-import { fundsOf, refuseExiting, underOwnerFunds } from "../funding.js";
+import { exitAtOf, fundsOf, ownerExiting, underOwnerFunds } from "../funding.js";
 import { budgeted, pageOf, Paging } from "../paging.js";
 import {
   ErrorEnvelope,
@@ -490,15 +490,14 @@ export function syncRoutes(app: App, deps: RouteDeps): void {
       const providerId = await providerOf(request);
       const modelId = BigInt(request.body.model_id);
 
-      const { rows: endpoints } = await deps.db.query<{ url: string }>(
-        "SELECT url FROM provider_endpoints WHERE provider_id = $1",
-        [providerId],
-      );
+      const [{ rows: endpoints }, { rows: asks }] = await Promise.all([
+        deps.db.query<{ url: string }>("SELECT url FROM provider_endpoints WHERE provider_id = $1", [providerId]),
+        deps.db.query<{ rate_in: bigint; rate_out: bigint }>(
+          "SELECT rate_in, rate_out FROM asks_chain WHERE provider_id = $1 AND model_id = $2 AND sla = 0",
+          [providerId, modelId],
+        ),
+      ]);
       if (endpoints.length === 0) throw noSyncAsk("this provider has no listed sync endpoint");
-      const { rows: asks } = await deps.db.query<{ rate_in: bigint; rate_out: bigint }>(
-        "SELECT rate_in, rate_out FROM asks_chain WHERE provider_id = $1 AND model_id = $2 AND sla = 0",
-        [providerId, modelId],
-      );
       const ask = asks[0];
       if (ask === undefined) throw noSyncAsk("this provider publishes no sync ask (sla 0) for model_id");
 
@@ -540,19 +539,18 @@ export function syncRoutes(app: App, deps: RouteDeps): void {
       }
       const owner = payment.owner;
 
-      await refuseExiting(chain, addresses.jobRegistry, owner);
-
       const ownerBytes = Buffer.from(owner.slice(2), "hex");
       const nonce = Buffer.from(payment.nonce.slice(2), "hex");
       const held = await underOwnerFunds(owner, async () => {
         const replayed = { kind: "replayed" } as const;
-        const { rows: used } = await deps.db.query("SELECT 1 FROM sync_holds WHERE owner = $1 AND nonce = $2", [
-          ownerBytes,
-          nonce,
-        ]);
-        if (used.length > 0) return replayed;
         const now = nowSeconds();
-        const funds = await fundsOf(chain, deps.db, addresses.jobRegistry, owner, feeBps, now);
+        const [exitAt, { rows: used }, funds] = await Promise.all([
+          exitAtOf(chain, addresses.jobRegistry, owner),
+          deps.db.query("SELECT 1 FROM sync_holds WHERE owner = $1 AND nonce = $2", [ownerBytes, nonce]),
+          fundsOf(chain, deps.db, addresses.jobRegistry, owner, feeBps, now),
+        ]);
+        if (exitAt !== 0n) throw ownerExiting(owner, exitAt);
+        if (used.length > 0) return replayed;
         if (funds.available < lock) return { kind: "short", available: funds.available } as const;
         const expiresAt = now + BigInt(deps.config.sync.holdSecs);
         // A nonce holds once per owner; a repeat another process inserted first inserts nothing.
