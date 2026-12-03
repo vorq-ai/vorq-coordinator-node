@@ -291,7 +291,7 @@ Registered providers, by id. `operator=0x…` keeps only the provider that addre
 **Auth:** public · **Index-backed:** yes · **Paged:** yes
 
 - `name` is the display name this coordinator gives the provider; `null` when it gives none. It is not on chain.
-- `endpoint` is the provider's sync endpoint, a base URL with no path and no trailing slash, such as `https://provider-a.vorq.co`; `null` when it has none. The OpenAI base URL is `<endpoint>/v1`, and a caller signs in there for `domain` = the endpoint's host and `uri` = the endpoint. Set by this coordinator's operator; not on chain.
+- `endpoint` is the provider's sync endpoint, a base URL with no path and no trailing slash, such as `https://vorq.provider.vorq.co`; `null` when it has none. The OpenAI base URL is `<endpoint>/v1`, and a caller signs in there for `domain` = the endpoint's host and `uri` = the endpoint. Set by this coordinator's operator; not on chain.
 - `box_key` is the X25519 key designated orders are sealed to; `null` until set.
 - `evidence` is the identity evidence published with `set_identity`, or `null`.
 - `reputation` is `100`–`1000`.

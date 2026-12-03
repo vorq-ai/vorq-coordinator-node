@@ -1,7 +1,7 @@
 -- The sync tier: a provider's public endpoint, and the ledger of sync calls.
 --
 -- `provider_endpoints` is the base URL a provider serves its OpenAI-compatible
--- endpoint at (`https://<name>.vorq.co`, no path, no trailing slash). NOT derived
+-- endpoint at (`https://<name>.provider.vorq.co`, no path, no trailing slash). NOT derived
 -- from chain: an operator sets it by hand, as `provider_names`, and no route or
 -- reducer writes it. A provider without one takes no sync hold.
 CREATE TABLE IF NOT EXISTS provider_endpoints (
