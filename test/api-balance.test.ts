@@ -235,6 +235,24 @@ describe("POST /v1/deposits", () => {
     expect(stub.broadcasts).toHaveLength(0);
   });
 
+  it("409s a token's refusal with the token's own words", async () => {
+    // `Error("ERC20: transfer amount exceeds balance")`, as the payment token reverts.
+    const data =
+      "0x08c379a0" +
+      "0000000000000000000000000000000000000000000000000000000000000020" +
+      "0000000000000000000000000000000000000000000000000000000000000026" +
+      "45524332303a207472616e7366657220616d6f756e7420657863656564732062" +
+      "616c616e63650000000000000000000000000000000000000000000000000000";
+    const { app, stub } = build({ simulate: () => ({ kind: "opaque", data: data as `0x${string}` }) });
+    const res = await app.inject({ method: "POST", url: "/v1/deposits", headers: auth, payload: depositBody() });
+    expect(res.statusCode).toBe(409);
+    expect(res.json().error).toMatchObject({
+      code: "Error",
+      message: "the chain refused this transaction: ERC20: transfer amount exceeds balance",
+    });
+    expect(stub.broadcasts).toHaveLength(0);
+  });
+
   it("409s the chain's refusal by name and relays nothing", async () => {
     const { app, stub } = build({ simulate: () => ({ kind: "revert", errorName: "BadDepositValue" }) });
     const res = await app.inject({

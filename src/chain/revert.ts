@@ -24,6 +24,8 @@ export interface Revert {
   reason: string;
   /** The revert data, when the node saw any. `null` when the node saw none. */
   raw: `0x${string}` | null;
+  /** The text of an `Error(string)` revert, a token's `require` message; `null` for every other revert. */
+  message: string | null;
 }
 
 const HEX_DATA = /^0x[0-9a-fA-F]*$/;
@@ -146,15 +148,16 @@ export function isVerdict(error: unknown): boolean {
  */
 export function decodeRevert(error: unknown, abis: readonly Abi[]): Revert {
   const data = revertData(error);
-  if (data === null) return { reason: "unknown", raw: null };
+  if (data === null) return { reason: "unknown", raw: null, message: null };
 
   for (const abi of abis) {
     try {
-      const { errorName } = decodeErrorResult({ abi, data });
-      return { reason: errorName, raw: data };
+      const { errorName, args } = decodeErrorResult({ abi, data });
+      const text = errorName === "Error" ? args?.[0] : undefined;
+      return { reason: errorName, raw: data, message: typeof text === "string" ? text : null };
     } catch {
       // Not this ABI's error. Try the next; `unknown` is the honest fallback.
     }
   }
-  return { reason: "unknown", raw: data };
+  return { reason: "unknown", raw: data, message: null };
 }

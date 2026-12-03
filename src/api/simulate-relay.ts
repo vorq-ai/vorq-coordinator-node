@@ -42,7 +42,9 @@ export async function simulateThenRelay(
     if (!isVerdict(error)) return sendFailure(error);
     const revert = decodeRevert(error, ABIS);
     const detail = revert.reason === "unknown" && revert.raw !== null ? ` (${revert.raw})` : "";
-    return refusal(revert.reason, `the chain refused this transaction: ${revert.reason}${detail}`);
+    // A token's `require` text is the diagnosis ("transfer amount exceeds balance");
+    // the name it travels under, `Error`, says nothing.
+    return refusal(revert.reason, `the chain refused this transaction: ${revert.message ?? revert.reason}${detail}`);
   };
 
   let gas: bigint;
