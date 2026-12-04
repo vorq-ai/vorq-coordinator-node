@@ -33,6 +33,7 @@ import {
   startSyncSettleKeeper,
   syncSettleTick,
   settlerOf,
+  SYNC_DUE_SLACK_MS,
   SYNC_RETRY_MAX_MS,
   SYNC_RETRY_MS,
   type ForeignProposal,
@@ -1031,6 +1032,42 @@ describe.skipIf(!TEST_DATABASE_URL)("the sync tier", () => {
       expect(chain.stub.broadcasts).toHaveLength(1);
     });
 
+    it("says when the next batch to land is due: at the pass that proposes it and at each pass before it is", async () => {
+      await charged(A, 1, 1000n, 10n);
+      const reg = registry();
+      const chain = chainFor(reg);
+      const dues: bigint[] = [];
+      const options = { onDue: (at: bigint) => dues.push(at) };
+
+      await pass(reg, chain, { sent: null }, options);
+      const at = reg.proposals.get(1n)!.at + reg.delay;
+      expect(dues).toEqual([at]);
+      await pass(reg, chain, { sent: null }, options);
+      expect(dues).toEqual([at, at]);
+
+      // Due: the pass settles it and names no time.
+      due(reg, 1n);
+      expect((await pass(reg, chain, { sent: null }, options))?.settled).toEqual([1n]);
+      expect(dues).toEqual([at, at]);
+    });
+
+    it("names no due time for a batch behind one that has not landed", async () => {
+      await charged(A, 1, 1000n, 10n);
+      const reg = registry();
+      const chain = chainFor(reg);
+      const dues: bigint[] = [];
+      const options = { onDue: (at: bigint) => dues.push(at) };
+      await pass(reg, chain, { sent: null }, options);
+      const first = reg.proposals.get(1n)!.at + reg.delay;
+      // Apart from the second batch's, whichever second that one is proposed in.
+      reg.proposals.get(1n)!.at -= 60n;
+
+      // A second batch is proposed while the first waits: only the first's time is named.
+      await charged(B, 1, 300n, 3n);
+      expect((await pass(reg, chain, { sent: null }, options))?.proposed).toEqual([2n]);
+      expect(dues).toEqual([first, first - 60n]);
+    });
+
     it("settles a batch once its delay has passed, exactly as proposed, with no cuts", async () => {
       await charged(A, 1, 1000n, 10n);
       const reg = registry();
@@ -1523,6 +1560,101 @@ describe.skipIf(!TEST_DATABASE_URL)("the sync tier", () => {
 
     afterEach(() => {
       vi.useRealTimers();
+    });
+
+    it("wakes when the batch it proposed becomes due and settles it, without waiting for the interval", async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+      await charged(A, 1, 1000n, 10n);
+      // No delay: the batch is due as soon as it is proposed, and still takes a pass of its own.
+      const reg = registry({ delay: 0n });
+      const chain = chainFor(reg);
+      const errors: unknown[] = [];
+      const keeper = startSyncSettleKeeper(
+        { db, chain: chain.stub.chain, config: chain.config, syncDelay: reg.delay, syncConsent: CONSENT },
+        (e) => errors.push(e),
+        () => undefined,
+        () => undefined,
+      );
+      try {
+        expect((await keeper.tick())?.proposed).toEqual([1n]);
+        expect(reg.landed).toBe(0n);
+
+        await vi.advanceTimersByTimeAsync(SYNC_DUE_SLACK_MS - 1);
+        await sleep(50);
+        expect(reg.landed).toBe(0n);
+        await vi.advanceTimersByTimeAsync(1);
+        await until(() => reg.landed === 1n);
+        expect(errors).toEqual([]);
+      } finally {
+        keeper.stop();
+      }
+    });
+
+    it("runs one more pass when the wake fires while a pass that read the batch as early is still running", async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+      await charged(A, 1, 1000n, 10n);
+      const reg = registry({ delay: 2n });
+      const chain = chainFor(reg);
+      // Holds a pass open at its stamp, which comes after it has judged every batch.
+      let hold: Promise<void> | null = null;
+      let reached = false;
+      const held: Db = {
+        ...db,
+        query: (async (text: string, params?: unknown[]) => {
+          if (hold !== null && text.includes("UPDATE sync_holds SET batch_seq")) {
+            reached = true;
+            await hold;
+          }
+          return db.query(text, params);
+        }) as Db["query"],
+      };
+      const errors: unknown[] = [];
+      const keeper = startSyncSettleKeeper(
+        { db: held, chain: chain.stub.chain, config: chain.config, syncDelay: reg.delay, syncConsent: CONSENT },
+        (e) => errors.push(e),
+        () => undefined,
+        () => undefined,
+      );
+      try {
+        expect((await keeper.tick())?.proposed).toEqual([1n]);
+
+        // The next pass reads the batch before it is due, then is held.
+        let release!: () => void;
+        hold = new Promise((resolve) => (release = resolve));
+        const second = keeper.tick();
+        await until(() => reached);
+        // The wake fires into the held pass, and the batch comes due.
+        await vi.advanceTimersByTimeAsync(Number(reg.delay) * 1000 + SYNC_DUE_SLACK_MS);
+        await sleep(Number(reg.delay) * 1000 + 200);
+        expect(reg.landed).toBe(0n);
+        hold = null;
+        release();
+        expect(await second).toMatchObject({ proposed: [], settled: [] });
+
+        await until(() => reg.landed === 1n);
+        expect(errors).toEqual([]);
+      } finally {
+        keeper.stop();
+      }
+    });
+
+    it("stop clears the wake for a batch not yet due", async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+      await charged(A, 1, 1000n, 10n);
+      const reg = registry({ delay: 0n });
+      const chain = chainFor(reg);
+      const keeper = startSyncSettleKeeper(
+        { db, chain: chain.stub.chain, config: chain.config, syncDelay: reg.delay, syncConsent: CONSENT },
+        () => undefined,
+        () => undefined,
+        () => undefined,
+      );
+      expect((await keeper.tick())?.proposed).toEqual([1n]);
+      keeper.stop();
+      await vi.advanceTimersByTimeAsync(SYNC_DUE_SLACK_MS * 10);
+      await sleep(50);
+      expect(reg.landed).toBe(0n);
+      expect(chain.stub.broadcasts).toHaveLength(1);
     });
 
     it("retries a failed pass after 60 s, doubling, and a clean pass resets it; stop clears it", async () => {

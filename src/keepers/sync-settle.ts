@@ -124,6 +124,13 @@ export const SYNC_RECEIPT_TIMEOUT_MS = 120_000;
 export const SYNC_RETRY_MS = 60_000;
 export const SYNC_RETRY_MAX_MS = 3_600_000;
 
+/**
+ * How long past a batch's due time the keeper wakes for it: the chain's clock is
+ * its last block's, a moment behind this one, and a pass the chain refuses as
+ * early costs a whole {@link SYNC_RETRY_MS}.
+ */
+export const SYNC_DUE_SLACK_MS = 3_000;
+
 /** The margin `assertSyncTiming` keeps under the exit delay and the consent: index lag and the batch's own landing. */
 export const SYNC_TIMING_MARGIN_SECS = 3600n;
 
@@ -187,6 +194,11 @@ export interface SyncSettleOptions {
   receiptTimeoutMs?: number;
   onWriteOff?: (writeOff: WriteOff) => void;
   onForeign?: (proposal: ForeignProposal) => void;
+  /**
+   * The next batch to land is proposed and not yet due: `at` is when it is, in
+   * Unix seconds. Called once per pass that leaves it so.
+   */
+  onDue?: (at: bigint) => void;
 }
 
 const hex = (bytes: Buffer): Hex => `0x${bytes.toString("hex")}`;
@@ -299,6 +311,13 @@ export async function syncSettleTick(
   const first = await readLanded();
   let landed = first;
   const result = (waiting: bigint | null): SyncSettleTick => ({ landed: first, proposed, settled, waiting });
+  // The pass reads the batches again after it stamps one: the time is named once.
+  let named: bigint | null = null;
+  const nameDue = (at: bigint) => {
+    if (at === named) return;
+    named = at;
+    options.onDue?.(at);
+  };
 
   if (state.sent !== null) {
     const mined = await minedIn(chain, state.sent.hash);
@@ -426,10 +445,17 @@ export async function syncSettleTick(
         }
         if ((await send(seq, data, "SyncProposed")) === null) return result(seq);
         proposed.push(seq);
+        // Its due time is its block's, which only the chain knows.
+        if (seq === landed + 1n) nameDue((await readProposal(seq)).at + deps.syncDelay);
         continue;
       }
 
-      if (seq !== landed + 1n || BigInt(Math.floor(Date.now() / 1000)) < proposal.at + deps.syncDelay) continue;
+      if (seq !== landed + 1n) continue;
+      const due = proposal.at + deps.syncDelay;
+      if (BigInt(Math.floor(Date.now() / 1000)) < due) {
+        nameDue(due);
+        continue;
+      }
 
       let cuts = batch.credits.map(() => 0n);
       try {
@@ -541,6 +567,11 @@ async function minedIn(chain: Chain, hash: Hex): Promise<bigint | null | undefin
  * {@link SYNC_RETRY_MS} later, doubling to {@link SYNC_RETRY_MAX_MS}, and a pass
  * that ends clean resets it. A tick refused because a pass is running is no
  * failure and schedules nothing.
+ *
+ * A pass that leaves the next batch proposed and not yet due sets one more
+ * pass for the moment it is. A proposal is mined a moment after the pass that
+ * sent it began, so the interval's own pass `syncDelay` later arrives just
+ * short of it and would leave the batch for a whole interval more.
  */
 export function startSyncSettleKeeper(
   deps: SyncSettleDeps,
@@ -554,7 +585,27 @@ export function startSyncSettleKeeper(
   let stopped = false;
   let failures = 0;
   let retry: NodeJS.Timeout | null = null;
+  let wake: NodeJS.Timeout | null = null;
+  // The wake fired while a pass was running: that pass read the batch before it was due.
+  let missed = false;
 
+  const cancelWake = () => {
+    if (wake !== null) clearTimeout(wake);
+    wake = null;
+  };
+  const wakeAt = (due: bigint) => {
+    cancelWake();
+    if (stopped) return;
+    wake = setTimeout(
+      () => {
+        wake = null;
+        if (running) missed = true;
+        else void tick();
+      },
+      Math.max(0, Number(due) * 1000 - Date.now()) + SYNC_DUE_SLACK_MS,
+    );
+    wake.unref();
+  };
   const cancelRetry = () => {
     if (retry !== null) clearTimeout(retry);
     retry = null;
@@ -576,7 +627,7 @@ export function startSyncSettleKeeper(
     running = true;
     let result: SyncSettleTick | null;
     try {
-      result = await syncSettleTick(deps, settler, state, { onWriteOff, onForeign });
+      result = await syncSettleTick(deps, settler, state, { onWriteOff, onForeign, onDue: wakeAt });
     } catch (error) {
       onError(error);
       result = null;
@@ -589,6 +640,10 @@ export function startSyncSettleKeeper(
       failures = 0;
       cancelRetry();
     }
+    if (missed) {
+      missed = false;
+      if (!stopped) void tick();
+    }
     return result;
   };
 
@@ -599,6 +654,7 @@ export function startSyncSettleKeeper(
       stopped = true;
       clearInterval(timer);
       cancelRetry();
+      cancelWake();
     },
     tick,
   };
