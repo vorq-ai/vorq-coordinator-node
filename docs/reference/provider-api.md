@@ -15,7 +15,7 @@ The deployment parameters a client or provider needs to sign.
 
 **Auth:** public · **Index-backed:** no (reads the chain)
 
-`contracts.usdc` is the payment token, and `token_domain` its EIP-712 `name` and `version` for signing a deposit. `block_time_ms` is the node's poll interval. `fee_bps` is the protocol fee. `sync_consent_secs` is `JobRegistry.SYNC_CONSENT` (259200, 72 hours): a direct sync call's `expiry` is signing time plus this, and a session's lasts this long.
+`contracts.usdc` is the payment token, and `token_domain` its EIP-712 `name` and `version` for signing a deposit. `block_time_ms` is the node's poll interval. `fee_bps` is the protocol fee. `sync_consent_secs` is `JobRegistry.SYNC_CONSENT` (259200, 72 hours): a direct sync call's `expiry` is signing time plus this, and a session's lasts this long. [`GET /v1/sync/models`](./client-api.md#get-v1syncmodels) carries the same fields but `head_block` and `block_time_ms` as its `chain`, with `fee_bps` from the index.
 
 **Errors:** `503 chain_unreachable` or `relay_unavailable` (`config_read`).
 

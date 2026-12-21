@@ -269,6 +269,17 @@ export async function applyEvent(
       return;
     }
 
+    case "FeesChanged": {
+      // The fee `GET /v1/sync/models` serves. An absolute assignment: the
+      // constructor's event writes the row, each `setFees` replaces it.
+      await db.query(
+        `INSERT INTO chain_fees (id, fee_bps) VALUES (1, $1)
+         ON CONFLICT (id) DO UPDATE SET fee_bps = EXCLUDED.fee_bps`,
+        [event.args.feeBps],
+      );
+      return;
+    }
+
     // -- ProviderRegistry -------------------------------------------------
     case "ProviderRegistered": {
       const a = event.args;

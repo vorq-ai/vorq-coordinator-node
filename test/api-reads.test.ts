@@ -119,6 +119,7 @@ const GATED_ROUTES = [
   "/evm/models",
   "/v1/models",
   "/evm/asks",
+  "/v1/sync/models",
   // Inlined rather than `hex(OWNER)`: both are defined below this constant, and
   // this list is only read inside a test body, so the literal is the small fix.
   `/evm/jobs/summary?owner=0x${"aa".repeat(20)}`,
@@ -1639,6 +1640,14 @@ describe.skipIf(!TEST_DATABASE_URL)("read API", () => {
   });
 
   describe("model catalog", () => {
+    /** The four limits of a model no operator has set. */
+    const NO_LIMITS = {
+      context_length: null,
+      max_output_tokens: null,
+      input_modalities: null,
+      supported_parameters: null,
+    };
+
     beforeEach(async () => {
       await db.query("INSERT INTO models (model_id, name) VALUES (7, 'model-a')");
       await db.query("INSERT INTO models (model_id, name, enabled) VALUES (8, 'model-b', FALSE)");
@@ -1650,7 +1659,7 @@ describe.skipIf(!TEST_DATABASE_URL)("read API", () => {
       expect(res.json()).toEqual({
         object: "list",
         data: [
-          { id: "model-a", object: "model", owned_by: "vorq", vorq: { model_id: 7, enabled: true } },
+          { id: "model-a", object: "model", owned_by: "vorq", vorq: { model_id: 7, enabled: true, ...NO_LIMITS } },
         ],
         as_of_block: 4242,
       });
@@ -1662,8 +1671,8 @@ describe.skipIf(!TEST_DATABASE_URL)("read API", () => {
       expect(res.json()).toEqual({
         object: "list",
         data: [
-          { id: "model-b", object: "model", owned_by: "vorq", vorq: { model_id: 8, enabled: false } },
-          { id: "model-a", object: "model", owned_by: "vorq", vorq: { model_id: 7, enabled: true } },
+          { id: "model-b", object: "model", owned_by: "vorq", vorq: { model_id: 8, enabled: false, ...NO_LIMITS } },
+          { id: "model-a", object: "model", owned_by: "vorq", vorq: { model_id: 7, enabled: true, ...NO_LIMITS } },
         ],
         as_of_block: 4242,
       });
@@ -1689,7 +1698,7 @@ describe.skipIf(!TEST_DATABASE_URL)("read API", () => {
         id: "model-a",
         object: "model",
         owned_by: "vorq",
-        vorq: { model_id: 7, enabled: true },
+        vorq: { model_id: 7, enabled: true, ...NO_LIMITS },
         as_of_block: 4242,
       });
     });
@@ -1699,7 +1708,34 @@ describe.skipIf(!TEST_DATABASE_URL)("read API", () => {
       // and a 404 says only that the name is unknown.
       const res = await get("/v1/models/model-b");
       expect(res.statusCode).toBe(200);
-      expect(res.json().vorq).toEqual({ model_id: 8, enabled: false });
+      expect(res.json().vorq).toEqual({ model_id: 8, enabled: false, ...NO_LIMITS });
+    });
+
+    it("serves a model's limits once an operator sets them, and nothing priced", async () => {
+      await db.query(
+        `UPDATE models SET context_length = 1048576, max_output_tokens = 131072,
+                input_modalities = '{text,image}', supported_parameters = '{tools,temperature}'
+          WHERE model_id = 7`,
+      );
+      await seedProvider({ provider_id: 1 });
+      await db.query("INSERT INTO asks_chain VALUES (1, 7, 0, 120000, 450000)");
+      await db.query("INSERT INTO provider_endpoints (provider_id, url) VALUES (1, 'https://a.provider.vorq.co')");
+      const limits = {
+        context_length: 1048576,
+        max_output_tokens: 131072,
+        input_modalities: ["text", "image"],
+        supported_parameters: ["tools", "temperature"],
+      };
+
+      const listed = (await get("/v1/models")).json().data[0];
+      const indexed = (await get("/evm/models")).json().data[1];
+      const one = (await get("/v1/models/model-a")).json();
+
+      for (const model of [listed, indexed, one]) {
+        expect(model.vorq).toEqual({ model_id: 7, enabled: true, ...limits });
+      }
+      // The catalog carries no price and no endpoint: those are `/v1/sync/models`'.
+      expect(Object.keys(listed)).toEqual(["id", "object", "owned_by", "vorq"]);
     });
 
     it("404s a name the catalog does not carry", async () => {

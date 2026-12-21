@@ -17,6 +17,8 @@ The models that can be ordered. Disabled models are not listed; [`GET /evm/model
 
 `id` is the model's name; `vorq.model_id` is the id orders use. `vorq.enabled` is `true` on every listed model.
 
+`vorq.context_length` (the most tokens one request may carry, input and output together), `vorq.max_output_tokens`, `vorq.input_modalities` (such as `["text", "image"]`) and `vorq.supported_parameters` (such as `["tools"]`) are the model's limits, set by this coordinator's operator; each is `null` until set. Prices and endpoints are not here: see [`GET /v1/sync/models`](#get-v1syncmodels) and [`GET /evm/asks`](./provider-api.md#get-evmasks).
+
 ```sh
 curl -s https://api.vorq.co/v1/models
 ```
@@ -56,7 +58,7 @@ Quote or submit an order. The same body, sent without and then with `amount`, fi
 - `amount` is the quoted `amount`: what the claim will lock from the owner's prepaid balance.
 - Send exactly one of `container` (the sealed container, base64, up to 15 679 488 bytes decoded) and `container_cid` (the `vorq.cid` of an `input` upload by `owner`).
 
-**Market probe** (a body with neither `rate_in` nor `rate_out`): `model_id`, `sla_secs`, `units_in`, `units_out` and optional `designated`, `max_rate_in` and `max_rate_out`, unsigned. The answer is `402` with `{"candidates": [...]}` only: every live ask for the model and window at or under the ceilings named, ranked as below, with no quote. See [Matching and leases](../concepts/matching-and-leases.md#the-market-probe).
+**Market probe** (a body with neither `rate_in` nor `rate_out`): exactly one of `model` (the model's name) and `model_id`, then `sla_secs`, `units_in`, `units_out` and optional `designated`, `max_rate_in` and `max_rate_out`, unsigned. A `model` is looked up among the enabled models. The answer is `402` with `{"model_id": 3, "candidates": [...]}` only: the model's id, and every live ask for the model and window at or under the ceilings named, ranked as below, with no quote. See [Matching and leases](../concepts/matching-and-leases.md#the-market-probe).
 
 **Response `402`**: the quote, when `amount` is absent. `x-vorq-retryable: false`.
 
@@ -98,6 +100,8 @@ Quote or submit an order. The same body, sent without and then with `amount`, fi
 | `400` | `container_without_payment` | A container was sent without `amount`. |
 | `400` | `container_required` | `amount` was sent without a container. |
 | `400` | `container_ambiguous` | Both `container` and `container_cid`. |
+| `400` | `model_ambiguous` | A probe with both `model` and `model_id`. A probe with neither is `400` with `code` `null` and `param` `model`. |
+| `404` | `model_not_found` | A probe's `model` names no enabled model. While the index is not ready the same miss answers the readiness `503` (`not_ready` or `chain_unreachable`, retryable) instead. |
 | `400` | `unknown_container` | `container_cid` names no `input` upload by `owner`, or it expired. |
 | `400` | `too_short`, `bad_version`, `commitment_mismatch` | The container is malformed or does not reproduce `c`. |
 | `409` | *(quote body)* | `amount` is not the current `cap + fee + gas_fee` (`gas_fee` or `fee_bps` changed), or the available balance no longer covers it. The body is a fresh `{quote, candidates, accepts}`. Make its `deposit` and resubmit with its `amount`. |
@@ -239,6 +243,47 @@ A sweep that fails after the payment settled answers `503 sweep_pending`, retrya
 | `429` | | The wallet is at `MONEY_RATE_LIMIT`, counted with `POST /v1/deposits`, checked before the payment moves. See [Errors](./errors.md). |
 | `503` | `facilitator_unreachable`, `settle_indeterminate` | The facilitator gave no verdict. After a settle the payment may have moved: send the same request again. |
 | `503` | `sweep_pending` | The payment settled and the credit has not landed. Send the same request again. |
+
+### GET /v1/sync/models
+
+Everything a sync call is signed from, in one read: the chain context, and every model a sync call can reach with its limits and its providers.
+
+**Auth:** public · **Index-backed:** yes · **Paged:** yes (by model)
+
+```json
+{
+  "chain": {
+    "chain_id": 8453,
+    "contracts": { "job_registry": "0x…", "provider_registry": "0x…", "ask_registry": "0x…", "usdc": "0x…" },
+    "decimals": 6, "token_domain": { "name": "USD Coin", "version": "2" },
+    "fee_bps": 100, "sync_consent_secs": 259200
+  },
+  "models": [
+    {
+      "model": "org/model", "model_id": 28,
+      "context_length": 1048576, "max_output_tokens": 131072,
+      "input_modalities": ["text", "image"], "supported_parameters": ["tools"],
+      "providers": [
+        { "provider_id": 3, "endpoint": "https://vorq.provider.vorq.co", "rate_in": "0.12", "rate_in_cached": "0.019", "rate_out": "0.45" }
+      ]
+    }
+  ],
+  "as_of_block": 123456
+}
+```
+
+- `chain` is what a [`SyncCall`](./signed-messages.md#synccall) is signed under: `chain_id`, `contracts`, `decimals` and `token_domain` from the deployment's address book, `fee_bps` as the index last saw it in the `JobRegistry`'s `FeesChanged` (see [The indexed fee](../concepts/indexing-and-readiness.md#the-indexed-fee)), and `sync_consent_secs`, the `JobRegistry.SYNC_CONSENT` constant. The same fields as [`GET /evm/chain`](./provider-api.md#get-evmchain), without `head_block` and `block_time_ms`. The route makes no chain call after a process's first request, which reads the `SYNC_CONSENT` constant once.
+- `models` lists the enabled models with at least one provider entry, by name. An entry is a provider's sync ask (`sla` `0`), listed, with a sync endpoint: one a [`SyncCall`](./signed-messages.md#synccall) can be signed for and sent to. Entries are cheapest first by `rate_in + rate_out`, then by `provider_id`.
+- The limits are those of [`GET /v1/models`](#get-v1models): `null` until set.
+- `endpoint` is the provider's base URL; the OpenAI base URL is `<endpoint>/v1`.
+- `rate_in`, `rate_out` are the provider's on-chain sync ask; `rate_in_cached` its listed cached-input rate, at most `rate_in`.
+- `model=<name>` narrows the answer to that model. A name with no entry (unknown, disabled, or with no sync ask) answers `200` with `models: []`.
+
+**Errors:** `503` as any index-backed route; `503 not_ready` until the index holds the fee; `503 chain_unreachable` with no chain configured; `503 chain_unreachable` or `relay_unavailable` (`config_read`) when a process's first read of `SYNC_CONSENT` fails.
+
+```sh
+curl -s "https://api.vorq.co/v1/sync/models?model=org/model"
+```
 
 ### GET /v1/sync/calls
 

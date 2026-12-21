@@ -34,6 +34,7 @@ import { ApiError, badRequest, errorBody, isRetryable } from "../errors.js";
 import { MAX_BODY_BYTES } from "../limits.js";
 import { formatUsd } from "../../money.js";
 import { throughPinner } from "../pin-failure.js";
+import { modelNotFound } from "./catalog.js";
 import { subjectQueue } from "../queue.js";
 import { jobLimiter } from "../rate-limit.js";
 import {
@@ -245,9 +246,11 @@ const neverChallengeAfterBytes: onSendHookHandler = async (request, reply, paylo
 /**
  * The market probe: a body naming no bid. Every order carries both rates, so a
  * body with neither is a client asking for the market before it signs anything.
+ * It names the model by exactly one of `model` (the name) and `model_id`.
  */
 export const MarketProbe = Type.Object({
-  model_id: Uint32(),
+  model: Type.Optional(Type.String({ description: "The model name. Exactly one of `model` and `model_id`." })),
+  model_id: Type.Optional(Uint32({ description: "The model id. Exactly one of `model` and `model_id`." })),
   sla_secs: Uint32({ maximum: Number(MAX_SLA_SECONDS), description: "The window, in seconds." }),
   units_in: Uint32(),
   units_out: Uint32(),
@@ -266,7 +269,8 @@ const JobBody = Type.Unsafe<MarketProbe | Submission>({
   type: "object",
   description:
     "**Probe** (neither `rate_in` nor `rate_out`): the ranked live asks for the model and window, " +
-    "within `max_rate_in` / `max_rate_out` where set, unsigned, answered `402 {candidates}`. **Challenge** (a signed order, no `amount`): " +
+    "within `max_rate_in` / `max_rate_out` where set, unsigned, answered `402 {model_id, candidates}`. " +
+    "It names the model by exactly one of `model` (the name) and `model_id`. **Challenge** (a signed order, no `amount`): " +
     "answered `402` with the quote: what the order locks and any deposit to make first. " +
     "**Submission** (order, `amount` and exactly one of `container`/`container_cid`): held, `202`, " +
     "until a provider's claim puts it on chain.",
@@ -306,7 +310,7 @@ const Held = Type.Object({
   task_cid: Type.String({ description: "The name this node filed the container under." }),
 });
 
-export function postRoutes(app: App, deps: RouteDeps): void {
+export function postRoutes(app: App, deps: RouteDeps, requireReady: () => Promise<void>): void {
   const pinner = pinnerFor(deps.config, deps.db);
   const serialized = subjectQueue("posts");
   const limiter = jobLimiter(deps.config.jobRateLimit);
@@ -335,9 +339,12 @@ export function postRoutes(app: App, deps: RouteDeps): void {
         body: JobBody,
         response: {
           202: Held,
-          402: Type.Union([Quote, Type.Object({ candidates: Type.Array(Candidate) })]),
+          402: Type.Union([
+            Quote,
+            Type.Object({ model_id: Int("The model's id, whichever way the probe named it."), candidates: Type.Array(Candidate) }),
+          ]),
           409: Type.Union([ErrorEnvelope, Quote]),
-          ...errors(400, 413, 429, 503),
+          ...errors(400, 404, 413, 429, 503),
         },
       },
     },
@@ -357,8 +364,9 @@ export function postRoutes(app: App, deps: RouteDeps): void {
       const { decimals } = deps.config.addresses;
       const ceiling = (text: string | undefined, param: string) =>
         text === undefined ? null : usdParam(text, decimals, param, true);
+      const modelId = await probeModelId(deps, body, requireReady);
       const job = {
-        modelId: BigInt(body.model_id),
+        modelId,
         slaSecs: BigInt(body.sla_secs),
         designated: BigInt(body.designated ?? 0),
         rateIn: ceiling(body.max_rate_in, "max_rate_in"),
@@ -377,7 +385,7 @@ export function postRoutes(app: App, deps: RouteDeps): void {
       return reply
         .code(402)
         .header("x-vorq-retryable", "false")
-        .send({ candidates: ranked.map((c) => candidateOf(c, decimals)) });
+        .send({ model_id: modelId, candidates: ranked.map((c) => candidateOf(c, decimals)) });
     }
 
     const chain = requireChain(deps.chain);
@@ -761,6 +769,43 @@ export function postRoutes(app: App, deps: RouteDeps): void {
 }
 
 /** One ranked provider as a `402` names it: who, the key to seal to, and its ask. */
+/**
+ * The model a probe names, by exactly one of `model` and `model_id`. A name is
+ * resolved against the enabled models, so a retired one is not found; an id is
+ * taken as sent, as it always was.
+ *
+ * This door is outside the readiness gate, and the catalog is the index's: a
+ * name the index has not replayed yet is the gate's retryable `503`, and only a
+ * miss on a ready index is the `404`.
+ */
+async function probeModelId(
+  deps: RouteDeps,
+  body: MarketProbe,
+  requireReady: () => Promise<void>,
+): Promise<bigint> {
+  if (body.model !== undefined && body.model_id !== undefined) {
+    throw new ApiError(
+      400,
+      "invalid_request",
+      "send exactly one of model and model_id",
+      "model",
+      "model_ambiguous",
+    );
+  }
+  if (body.model_id !== undefined) return BigInt(body.model_id);
+  if (body.model === undefined) throw badRequest("model or model_id is required", "model");
+  const { rows } = await deps.db.query<{ model_id: bigint }>(
+    "SELECT model_id FROM models WHERE name = $1 AND enabled",
+    [body.model],
+  );
+  const row = rows[0];
+  if (row === undefined) {
+    await requireReady();
+    throw modelNotFound(body.model);
+  }
+  return row.model_id;
+}
+
 const candidateOf = (candidate: Candidate, decimals: number) => ({
   provider_id: candidate.provider_id,
   box_key: candidate.box_key,

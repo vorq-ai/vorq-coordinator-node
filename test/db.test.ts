@@ -48,6 +48,8 @@ const TABLES = [
   // The batch surface's own row, and the client's record of its batch. Preserved
   // for its lines' reason: no chain log groups a set of jobs into one batch.
   "batches",
+  // `JobRegistry.feeBps` from its latest `FeesChanged`. Droppable — chain-derived.
+  "chain_fees",
   "cursor",
   // `file_id → cid`. Preserved for `pins`' reason: the pair is on no chain log,
   // and without it every batch names an input file this node cannot resolve.
@@ -385,6 +387,78 @@ describe.skipIf(!TEST_DATABASE_URL)("db", () => {
           await expect(db.query(URL, [3, url])).rejects.toThrow(/check constraint/);
         }
         await db.query("DELETE FROM provider_endpoints");
+      });
+    });
+
+    describe("0012_model_limits", () => {
+      const limitColumns = () =>
+        db.query<{ column_name: string; data_type: string; is_nullable: string }>(
+          `SELECT column_name, data_type, is_nullable FROM information_schema.columns
+            WHERE table_schema = $1 AND table_name = 'models'
+              AND column_name IN ('context_length', 'max_output_tokens', 'input_modalities', 'supported_parameters')
+            ORDER BY column_name`,
+          [TEST_SCHEMA],
+        );
+      const checks = () =>
+        db.query<{ conname: string }>(
+          "SELECT conname FROM pg_constraint WHERE conrelid = 'models'::regclass AND contype = 'c' ORDER BY conname",
+        );
+
+      it("adds four nullable columns once, however often it runs, and keeps what is set", async () => {
+        await db.migrate();
+        const before = await checks();
+        await db.query("INSERT INTO models (model_id, name) VALUES (7, 'model-a')");
+        await db.query(
+          "UPDATE models SET context_length = 8192, input_modalities = '{text}' WHERE model_id = 7",
+        );
+        const file = readFileSync(new URL("../src/db/migrations/0012_model_limits.sql", import.meta.url), "utf8");
+
+        await db.query(file);
+        await db.query(file);
+
+        expect((await limitColumns()).rows).toEqual([
+          { column_name: "context_length", data_type: "bigint", is_nullable: "YES" },
+          { column_name: "input_modalities", data_type: "ARRAY", is_nullable: "YES" },
+          { column_name: "max_output_tokens", data_type: "bigint", is_nullable: "YES" },
+          { column_name: "supported_parameters", data_type: "ARRAY", is_nullable: "YES" },
+        ]);
+        expect((await checks()).rows).toEqual(before.rows);
+        const { rows } = await db.query(
+          "SELECT context_length, max_output_tokens, input_modalities, supported_parameters FROM models",
+        );
+        expect(rows).toEqual([
+          { context_length: 8192n, max_output_tokens: null, input_modalities: ["text"], supported_parameters: null },
+        ]);
+        await db.query("DELETE FROM models");
+      });
+
+      it("refuses a limit that is not positive", async () => {
+        await db.migrate();
+        await db.query("INSERT INTO models (model_id, name) VALUES (7, 'model-a')");
+        for (const column of ["context_length", "max_output_tokens"]) {
+          await expect(db.query(`UPDATE models SET ${column} = 0`)).rejects.toThrow(/check constraint/);
+        }
+        await db.query("DELETE FROM models");
+      });
+    });
+
+    describe("0013_chain_fees", () => {
+      it("holds one row at most, and keeps it across a replay of the file", async () => {
+        await db.migrate();
+        await db.query("INSERT INTO chain_fees (fee_bps) VALUES (100)");
+        await expect(db.query("INSERT INTO chain_fees (id, fee_bps) VALUES (2, 50)")).rejects.toThrow(
+          /check constraint/,
+        );
+        const file = readFileSync(new URL("../src/db/migrations/0013_chain_fees.sql", import.meta.url), "utf8");
+
+        await db.query(file);
+        await db.query(file);
+
+        const { rows } = await db.query("SELECT id, fee_bps FROM chain_fees");
+        expect(rows).toEqual([{ id: 1n, fee_bps: 100n }]);
+        const rls = await db.query("SELECT relrowsecurity FROM pg_class WHERE oid = 'chain_fees'::regclass");
+        expect(rls.rows).toEqual([{ relrowsecurity: true }]);
+        await db.query("DELETE FROM chain_fees");
       });
     });
 

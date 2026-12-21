@@ -258,6 +258,8 @@ interface StoreOptions {
   syncReserved?: bigint;
   /** Model ids the catalog knows, mapped to their `enabled` flag. */
   models?: Map<bigint, boolean>;
+  /** Model names the catalog knows, for a probe by name. */
+  names?: Map<string, { modelId: bigint; enabled: boolean }>;
   /**
    * Job ids this node already holds a row for. A held insert adds its own id, so
    * a second post of the same order finds the first one's row.
@@ -342,6 +344,13 @@ function stubDb(options: StoreOptions = {}): Db {
     if (text.includes("UPDATE provider_presence")) {
       options.bumps?.push([...(params ?? [])]);
       return { rows: [] };
+    }
+    // A probe's name lookup. Answers a disabled name only to a query that does
+    // not filter it, so a lookup that forgot `enabled` finds the retired model.
+    if (text.includes("FROM models WHERE name")) {
+      const found = options.names?.get(params?.[0] as string);
+      if (found === undefined || (!found.enabled && text.includes("AND enabled"))) return { rows: [] };
+      return { rows: [{ model_id: found.modelId }] };
     }
     if (text.includes("FROM models")) {
       const enabled = models.get(BigInt(params?.[0] as bigint | number));
@@ -448,10 +457,12 @@ afterEach(() => {
   store.requests.length = 0;
 });
 
-const stubIndexer = (): Indexer => ({
+const stubIndexer = (
+  status: () => Promise<IndexerStatus> = async () => ({ cursor: 9n, head: 9n, ready: true, forked: null }),
+): Indexer => ({
   coldStart: async () => undefined,
   poll: async () => undefined,
-  status: async (): Promise<IndexerStatus> => ({ cursor: 9n, head: 9n, ready: true, forked: null }),
+  status,
   start: async () => undefined,
   stop: async () => undefined,
 });
@@ -1546,6 +1557,7 @@ describe("POST /v1/jobs — the hold", () => {
 
     expect(probe.statusCode).toBe(402);
     expect(probe.json()).toEqual({
+      model_id: 3,
       candidates: [
         {
           provider_id: 5,
@@ -1557,6 +1569,104 @@ describe("POST /v1/jobs — the hold", () => {
       ],
     });
     expect(bumps).toEqual([["5", "3"]]);
+  });
+
+  describe("a probe names its model by exactly one of model and model_id", () => {
+    const NAMES = new Map([
+      ["org/model-a:fp8", { modelId: 3n, enabled: true }],
+      ["org/retired", { modelId: 4n, enabled: false }],
+    ]);
+    const window = { sla_secs: 86400, units_in: 10, units_out: 20 };
+
+    it("resolves a name to its id, ranks that id and answers it", async () => {
+      const ranked: unknown[][] = [];
+      const bumps: unknown[][] = [];
+      const candidates: Candidate[] = [
+        { provider_id: 5n, box_key: Buffer.alloc(32, 1), rate_in: 1n, rate_out: 2n, rate_in_cached: 1n },
+      ];
+      const { app } = harness({ names: NAMES, ranked, bumps, candidates });
+
+      const probe = await post(app, { model: "org/model-a:fp8", ...window });
+
+      expect(probe.statusCode).toBe(402);
+      expect(probe.json().model_id).toBe(3);
+      expect(probe.json().candidates).toHaveLength(1);
+      // $1 of the ranking is the model id.
+      expect(ranked.map((params) => params[0])).toEqual(["3"]);
+      expect(bumps).toEqual([["5", "3"]]);
+    });
+
+    it("takes an id as sent, with no catalog read, and answers it back", async () => {
+      // No `names`: a lookup by name would find nothing and 404.
+      const { app } = harness();
+      const probe = await post(app, { model_id: 9, ...window });
+      expect(probe.statusCode).toBe(402);
+      expect(probe.json()).toEqual({ model_id: 9, candidates: [] });
+    });
+
+    it("refuses both, naming model_ambiguous", async () => {
+      const { app } = harness({ names: NAMES });
+      const probe = await post(app, { model: "org/model-a:fp8", model_id: 3, ...window });
+      expect(probe.statusCode).toBe(400);
+      expect(probe.json().error).toMatchObject({ type: "invalid_request_error", param: "model", code: "model_ambiguous" });
+    });
+
+    it("refuses neither", async () => {
+      const { app } = harness({ names: NAMES });
+      const probe = await post(app, window);
+      expect(probe.statusCode).toBe(400);
+      expect(probe.json().error).toMatchObject({ type: "invalid_request_error", param: "model", code: null });
+    });
+
+    it("answers an unknown and a disabled name 404 model_not_found, as GET /v1/models/{name} does", async () => {
+      const ranked: unknown[][] = [];
+      const { app } = harness({ names: NAMES, ranked });
+      for (const model of ["org/unknown", "org/retired"]) {
+        const probe = await post(app, { model, ...window });
+        expect(probe.statusCode, model).toBe(404);
+        expect(probe.json().error, model).toEqual({
+          message: `No such model: ${model}`,
+          type: "invalid_request_error",
+          param: null,
+          code: "model_not_found",
+        });
+      }
+      expect(ranked).toEqual([]);
+    });
+
+    describe("while the index is not ready", () => {
+      const trailing = (status: () => Promise<IndexerStatus>) => {
+        const app = buildApp({ db: stubDb({ names: NAMES }), indexer: stubIndexer(status), config: testConfig() });
+        open.push(app);
+        return app;
+      };
+      const behind = async (): Promise<IndexerStatus> => ({ cursor: 1n, head: 900n, ready: false, forked: null });
+
+      it("answers a name it cannot find with the gate's retryable 503, not a 404", async () => {
+        const probe = await post(trailing(behind), { model: "org/unknown", ...window });
+        expect(probe.statusCode).toBe(503);
+        expect(probe.json().error).toEqual({ message: "index catching up", type: "not_ready", param: null, code: null });
+        expect(probe.headers["x-vorq-retryable"]).toBe("true");
+
+        const unreachable = await post(trailing(() => Promise.reject(new Error("down"))), {
+          model: "org/unknown",
+          ...window,
+        });
+        expect(unreachable.statusCode).toBe(503);
+        expect(unreachable.json().error.type).toBe("chain_unreachable");
+        expect(unreachable.headers["x-vorq-retryable"]).toBe("true");
+      });
+
+      it("still answers a name it finds, and an id, as when ready", async () => {
+        const app = trailing(behind);
+        const byName = await post(app, { model: "org/model-a:fp8", ...window });
+        expect(byName.statusCode).toBe(402);
+        expect(byName.json().model_id).toBe(3);
+        const byId = await post(app, { model_id: 9, ...window });
+        expect(byId.statusCode).toBe(402);
+        expect(byId.json().model_id).toBe(9);
+      });
+    });
   });
 
   it("never advances the cursor for a pinned market probe", async () => {

@@ -38,11 +38,16 @@ type Named<abi extends Abi, names extends ContractEventName<abi>> = Extract<
 /**
  * The JobRegistry events the projection stores.
  *
- * `FeesChanged`, `SlaAllowedChanged` and `TreasuryChanged` are deliberately
- * absent. They exist on chain for audit; the node reads that configuration
- * through Task 2's cached `eth_call` reader, and a second copy in the index
- * could only ever disagree with the chain. What a job paid needs none of them:
- * `Posted` carries its gas fee and `Settled` its protocol fee.
+ * `SlaAllowedChanged` and `TreasuryChanged` are deliberately absent. They exist
+ * on chain for audit; the node reads that configuration through Task 2's cached
+ * `eth_call` reader, and a second copy in the index could only ever disagree
+ * with the chain. What a job paid needs none of them: `Posted` carries its gas
+ * fee and `Settled` its protocol fee.
+ *
+ * `FeesChanged` is projected for its `feeBps` alone, into `chain_fees`, and only
+ * `GET /v1/sync/models` reads it there: that listing answers from the index
+ * with no chain call. Every door that charges, the hold door and `/evm/chain`
+ * still read the fee from the chain.
  *
  * `WithdrawRequested` and `Withdrawn` bracket an owner's exit: the keeper that
  * pays it out and the provider poll read the pending ones from the index.
@@ -63,6 +68,7 @@ const JOB_EVENTS = [
   "Withdrawn",
   "SyncSettled",
   "SyncProposed",
+  "FeesChanged",
 ] as const;
 
 /** Every ProviderRegistry event is projected, `ModelEnabledChanged` included (R5). */

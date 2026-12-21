@@ -7,7 +7,7 @@ The coordinator's view of the market is an **index**: a projection of the VORQ c
 
 ## Two kinds of route
 
-- **Index-backed** routes read the index: the job book, job reads, providers, the catalog, asks, the allowlist and batch reads. They answer only when the index is fresh, and every response carries `as_of_block`.
+- **Index-backed** routes read the index: the job book, job reads, providers, the catalog, asks, the sync models, the allowlist and batch reads. They answer only when the index is fresh, and every response carries `as_of_block`.
 - **Chain-backed and write** routes read the chain or relay to it: `/evm/chain`, `/evm/ops`, `/evm/simulate/claim`, `POST /v1/jobs` and its cancel, the balance routes, file routes, `POST /v1/batches`, `PUT /evm/asks` and the escrow routes. They are never held back by index lag and carry no `as_of_block`.
 
 `POST /evm/simulate/claim` reads the chain on purpose: it stays accurate while the index trails, which is exactly when a provider needs it.
@@ -33,6 +33,10 @@ While not ready, index-backed routes answer `503` with type `not_ready` (or `cha
 ## Your own writes
 
 An order submitted to this coordinator is a row from the moment it answers `202`, and a cancel ends it before the `200` returns. A claim relayed by this coordinator is written to the job from its receipt before the answer goes out. Every other change, including settlements, fails and reclaims, and jobs claimed through another coordinator, appears once the indexer reaches its block.
+
+## The indexed fee
+
+The index keeps one value of the `JobRegistry`'s configuration: `fee_bps`, from its latest `FeesChanged` event, in the one-row table `chain_fees`. The constructor emits the first, so a replay from `deployBlock` always fills it. Only [`GET /v1/sync/models`](../reference/client-api.md#get-v1syncmodels) reads it, so that listing makes no chain call; every route that charges, and `GET /evm/chain`, reads the fee from the chain. Until the row exists, that listing answers `503 not_ready`.
 
 ## Reorgs
 

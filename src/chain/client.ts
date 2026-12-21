@@ -500,9 +500,10 @@ export function floorMemo(): <T>(
 /**
  * A single value refreshed at most once per TTL, with concurrent misses sharing
  * one upstream call. Without that sharing, a burst of requests arriving on a
- * cold or just-expired cell would each start their own `eth_call`.
+ * cold or just-expired cell would each start their own `eth_call`. A contract
+ * constant passes `Infinity`: read once, kept for the process.
  */
-function cell<T>(load: () => Promise<T>) {
+function cell<T>(load: () => Promise<T>, ttlMs = CHAIN_PARAMS_TTL_MS) {
   let cached: { value: T; expiresAt: number } | null = null;
   let inflight: Promise<T> | null = null;
   let epoch = 0;
@@ -520,7 +521,7 @@ function cell<T>(load: () => Promise<T>) {
         // re-check that called bust. The caller that started the read still
         // receives what it read.
         if (epoch === startedAt) {
-          cached = { value, expiresAt: Date.now() + CHAIN_PARAMS_TTL_MS };
+          cached = { value, expiresAt: Date.now() + ttlMs };
         }
         return value;
       });
@@ -557,7 +558,7 @@ export interface ChainParams {
   slaAllowed(secs: number): Promise<boolean>;
   /** `SYNC_CONSENT`: how long a sync call's consent lasts, seconds. */
   syncConsent(): Promise<bigint>;
-  /** Drops every cached value. Used for the re-check immediately before relaying. */
+  /** Drops every cached value but the constant `syncConsent`. Used for the re-check immediately before relaying. */
   bust(): void;
 }
 
@@ -583,8 +584,13 @@ export function chainParams(reader: ChainReader, addresses: Addresses): ChainPar
   const depositFee = cell(() => client.readContract({ ...at, functionName: "depositFee" }));
   // R77-off-request-path: as `feeBps` above — reached only through `configRead`.
   const treasury = cell(() => client.readContract({ ...at, functionName: "treasury" }));
-  // R77-off-request-path: as `feeBps` above — the sync hold door and `GET /evm/chain` wrap it in a `viewRead`.
-  const syncConsent = cell(async () => BigInt(await client.readContract({ ...at, functionName: "SYNC_CONSENT" })));
+  // R77-off-request-path: as `feeBps` above — the sync hold door, `GET /evm/chain` and
+  // `GET /v1/sync/models` wrap it in a `viewRead`. A compile-time constant of the
+  // contract, so a successful read is kept for the process, and a failed one is not.
+  const syncConsent = cell(
+    async () => BigInt(await client.readContract({ ...at, functionName: "SYNC_CONSENT" })),
+    Infinity,
+  );
 
   // One cell per `secs`: the answer differs per value, and the set of SLAs a
   // node is asked about is small and bounded by what providers actually list.
@@ -617,7 +623,7 @@ export function chainParams(reader: ChainReader, addresses: Addresses): ChainPar
       gasFee.bust();
       depositFee.bust();
       treasury.bust();
-      syncConsent.bust();
+      // `syncConsent` is a constant: never stale, so never dropped.
       sla.clear();
     },
   };

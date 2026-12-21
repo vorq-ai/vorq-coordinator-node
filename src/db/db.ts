@@ -67,6 +67,7 @@ export const DROPPABLE: readonly string[] = [
   "allowlist",
   "asks_chain",
   "owner_exits",
+  "chain_fees",
   // Advisory matcher state, not chain-derived and free to re-earn: both are
   // rewritten by the next provider poll. Chain state is the authority either
   // table only anticipates.

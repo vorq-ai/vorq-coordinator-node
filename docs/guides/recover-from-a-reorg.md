@@ -26,12 +26,12 @@ The index is a projection of the chain, except for the open orders: an order nob
 ```sql
 BEGIN;
 DELETE FROM jobs WHERE order_sig IS NULL;
-DROP TABLE IF EXISTS cursor, providers, models, allowlist, asks_chain,
+DROP TABLE IF EXISTS cursor, providers, models, allowlist, asks_chain, owner_exits, chain_fees,
   provider_presence, job_leases, schema_migrations CASCADE;
 COMMIT;
 ```
 
-This is `dropDerived` in [`src/db/db.ts`](https://github.com/vorq-ai/vorq-coordinator-node/blob/main/src/db/db.ts): the rows it keeps are `PRUNED`, the tables it drops `DROPPABLE`. A kept row is an open order, or one its owner cancelled before any claim. Keep `pins`, `files`, `batches`, `batch_lines`, `provider_names`, `provider_endpoints`, `quotes_live` and `sync_holds` as well: they record uploads, batches, display names, sync endpoints, unpublished ask snapshots and the sync charges no batch has carried yet, which the chain cannot give back. Never drop the whole schema.
+This is `dropDerived` in [`src/db/db.ts`](https://github.com/vorq-ai/vorq-coordinator-node/blob/main/src/db/db.ts): the rows it keeps are `PRUNED`, the tables it drops `DROPPABLE`. A kept row is an open order, or one its owner cancelled before any claim. Keep `pins`, `files`, `batches`, `batch_lines`, `provider_names`, `provider_endpoints`, `quotes_live` and `sync_holds` as well: they record uploads, batches, display names, sync endpoints, unpublished ask snapshots and the sync charges no batch has carried yet, which the chain cannot give back. Never drop the whole schema. The model limits an operator set on `models` are dropped with it; set them again once the node is ready.
 
 ## 3. Start the node
 

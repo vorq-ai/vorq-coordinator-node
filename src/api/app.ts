@@ -24,6 +24,7 @@ import { balanceRoutes } from "./routes/balance.js";
 import { postRoutes } from "./routes/post.js";
 import { providerRoutes } from "./routes/providers.js";
 import { relayRoutes } from "./routes/relay.js";
+import { syncModelRoutes } from "./routes/sync-models.js";
 import { syncRoutes } from "./routes/sync.js";
 import { compileSchema, validationFailure } from "./schemas/ajv.js";
 import { AsOfBlock, Int, Nullable } from "./schemas/common.js";
@@ -375,6 +376,19 @@ function routes(
     },
   );
 
+  /** The readiness gate's check: throws its `503` while the index is not ready. */
+  const requireReady = async (): Promise<void> => {
+    const result = await readiness();
+    if (!result.ok) {
+      throw new ApiError(
+        503,
+        "chain_unreachable",
+        "chain unreachable; readiness cannot be determined",
+      );
+    }
+    if (!result.status.ready) throw new ApiError(503, "not_ready", "index catching up");
+  };
+
   // -------------------------------------------------------------------------
   // Chain-backed routes, outside the gate
   // -------------------------------------------------------------------------
@@ -389,7 +403,10 @@ function routes(
   // is: an order refused for a second because the index was catching up is a
   // job the client cannot place. It carries no `as_of_block` (R28): what it reads
   // is the chain and the open orders this node writes itself.
-  postRoutes(app, { db, config, chain });
+  // Handed the gate's own check: a probe by name that misses while the index
+  // is not ready answers the gate's `503`, not a `404` for a model the replay
+  // has not reached yet.
+  postRoutes(app, { db, config, chain }, requireReady);
   // The prepaid balance. Outside the gate for the same reason: the balance is
   // read from the chain, and the reservation from the open orders this node
   // holds itself — rows it writes, not rows the indexer has to reach.
@@ -448,17 +465,7 @@ function routes(
      * third cause appears, and it will. The header is the contract; the type is
      * diagnosis. Plans 3 and 4 inherit this on every gated route they add.
      */
-    gated.addHook("onRequest", async () => {
-      const result = await readiness();
-      if (!result.ok) {
-        throw new ApiError(
-          503,
-          "chain_unreachable",
-          "chain unreachable; readiness cannot be determined",
-        );
-      }
-      if (!result.status.ready) throw new ApiError(503, "not_ready", "index catching up");
-    });
+    gated.addHook("onRequest", requireReady);
 
     /**
      * The block every index-backed response is stamped with.
@@ -478,6 +485,9 @@ function routes(
     providerRoutes(gated, db, asOfBlock);
     catalogRoutes(gated, db, asOfBlock);
     askBookRoutes(gated, db, config.addresses.decimals, asOfBlock);
+    // Reads the indexed asks and fee, so it is gated: a sync caller signs its
+    // first call from this one answer.
+    syncModelRoutes(gated, { db, config, chain }, asOfBlock);
     // Read, list and cancel. Every one of them answers with a fold over `jobs`,
     // so serving one while the index trails would be exactly the stale answer
     // this gate exists to refuse — cancel included, because its refusal ("this

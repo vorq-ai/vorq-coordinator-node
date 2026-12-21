@@ -151,15 +151,19 @@ export const pageOf = (query: { limit?: number; offset?: number }): Page => ({
  * permanently unreachable, and — because offset paging cannot step over what it
  * never returned — so would every row behind it. One 5 MB row is a bad response;
  * a list that can never be read past position n is a broken one.
+ *
+ * `bodyBytes` is what the body carries beside the rows and the envelope — the
+ * serialised `chain` object on `/v1/sync/models` — and is charged up front.
  */
 export function budgeted<R, T>(
   rows: readonly R[],
   page: Page,
   reply: FastifyReply,
   toWire: (row: R) => T,
+  bodyBytes = 0,
 ): T[] {
   const items: T[] = [];
-  let bytes = PAGE_ENVELOPE_BYTES;
+  let bytes = PAGE_ENVELOPE_BYTES + bodyBytes;
 
   for (const row of rows) {
     const item = toWire(row);

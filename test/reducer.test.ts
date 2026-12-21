@@ -19,7 +19,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { askRegistryAbi } from "../src/abi/askRegistry.js";
 import { jobRegistryAbi } from "../src/abi/jobRegistry.js";
 import { providerRegistryAbi } from "../src/abi/providerRegistry.js";
-import { openDb, type Db } from "../src/db/db.js";
+import { dropDerived, openDb, type Db } from "../src/db/db.js";
 import {
   decodeLog,
   jsonbFromBytes,
@@ -111,7 +111,7 @@ const TASK_CID = stringToHex("bafkreitaskcid");
 const RESULT_CID = stringToHex("bafkreiresultcid");
 
 /** Every table the reducer is allowed to write. `pins` and `quotes_live` are not derived (R44). */
-const DERIVED = ["allowlist", "asks_chain", "cursor", "jobs", "models", "owner_exits", "providers"] as const;
+const DERIVED = ["allowlist", "asks_chain", "chain_fees", "cursor", "jobs", "models", "owner_exits", "providers"] as const;
 
 /** The relay gas fee a `Posted` carries, in atomic units. */
 const GAS_FEE = 30_000n;
@@ -192,6 +192,9 @@ interface PostedOverrides {
   gasFee?: bigint;
   taskCid?: Hex;
 }
+
+const feesChanged = (feeBps: number): Emit =>
+  job(encodeLog(jobRegistryAbi, "FeesChanged", { feeBps, gasFee: 1n, depositFee: 2n }));
 
 const posted = (over: PostedOverrides = {}): Emit =>
   job(
@@ -353,6 +356,7 @@ describe("decodeLog", () => {
       [withdrawn(OWNER, 5n), "Withdrawn"],
       [syncSettled(1n, 3n), "SyncSettled"],
       [syncProposed(1n, `0x${"aa".repeat(32)}`, 3n), "SyncProposed"],
+      [feesChanged(100), "FeesChanged"],
       [providerRegistered(1), "ProviderRegistered"],
       [listedChanged(1, false), "ListedChanged"],
       [capacityChanged(1, 5, 2), "CapacityChanged"],
@@ -386,12 +390,11 @@ describe("decodeLog", () => {
   });
 
   it("returns null for the JobRegistry config events the index never projects", () => {
-    // Fees, SLA and treasury come from Task 2's cached `eth_call` reader. A
-    // second copy in the projection could disagree with the chain, so these
-    // topics are deliberately absent from the decode table. What a job paid
-    // rides on its own `Posted` and `Settled` instead.
+    // SLA and treasury come from Task 2's cached `eth_call` reader. A second
+    // copy in the projection could disagree with the chain, so these topics are
+    // deliberately absent from the decode table. What a job paid rides on its
+    // own `Posted` and `Settled` instead.
     const config = [
-      job(encodeLog(jobRegistryAbi, "FeesChanged", { feeBps: 250, gasFee: 1n, depositFee: 2n })),
       job(
         encodeLog(jobRegistryAbi, "SlaAllowedChanged", {
           secs: 3600,
@@ -759,6 +762,30 @@ describe.skipIf(!TEST_DATABASE_URL)("reduceRange", () => {
 
       const { rows } = await db.query<{ count: bigint }>("SELECT count(*) FROM jobs");
       expect(rows[0]?.count).toBe(0n);
+    });
+  });
+
+  describe("the indexed fee", () => {
+    const feeRow = async () => (await db.query<{ fee_bps: bigint }>("SELECT fee_bps FROM chain_fees")).rows;
+
+    it("holds the latest FeesChanged's feeBps in one row", async () => {
+      await reduceRange(db, stream([feesChanged(100)]), 1n);
+      expect(await feeRow()).toEqual([{ fee_bps: 100n }]);
+
+      await reduceRange(db, stream([feesChanged(250)], 2n), 2n);
+      expect(await feeRow()).toEqual([{ fee_bps: 250n }]);
+    });
+
+    it("comes back with the replay after a rebuild", async () => {
+      const logs = stream([feesChanged(100), posted(), feesChanged(250)]);
+      await reduceRange(db, logs, 3n);
+
+      await dropDerived(db);
+      await db.migrate();
+      expect(await feeRow()).toEqual([]);
+
+      await reduceRange(db, logs, 3n);
+      expect(await feeRow()).toEqual([{ fee_bps: 250n }]);
     });
   });
 
@@ -1421,6 +1448,8 @@ describe.skipIf(!TEST_DATABASE_URL)("reduceRange", () => {
         withdrawRequested(OPERATOR, 1_700_086_400n),
         withdrawRequested(OWNER, 1_700_000_000n),
         withdrawn(OWNER, 9n),
+        feesChanged(100),
+        feesChanged(250),
       ]);
       const toBlock = BigInt(range.length);
 
@@ -1553,9 +1582,9 @@ describe.skipIf(!TEST_DATABASE_URL)("reduceRange", () => {
   });
 
   it("skips logs it does not project and still advances the cursor", async () => {
-    const feesChanged = job(encodeLog(jobRegistryAbi, "FeesChanged", { feeBps: 250, gasFee: 1n, depositFee: 2n }));
+    const slaChanged = job(encodeLog(jobRegistryAbi, "SlaAllowedChanged", { secs: 3600, allowed: true }));
 
-    const applied = await reduceRange(db, stream([feesChanged, posted()]), 2n);
+    const applied = await reduceRange(db, stream([slaChanged, posted()]), 2n);
 
     expect(applied).toBe(1);
     const { rows } = await db.query<{ count: bigint }>("SELECT count(*) FROM jobs");

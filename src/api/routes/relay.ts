@@ -24,7 +24,7 @@ import { errors, HexOut, Int } from "../schemas/common.js";
  * readiness gate and carries no `as_of_block` (R28).
  */
 
-const ChainContext = Type.Object({
+export const ChainContext = Type.Object({
   chain_id: Type.Integer(),
   contracts: Type.Object({
     job_registry: HexOut(),

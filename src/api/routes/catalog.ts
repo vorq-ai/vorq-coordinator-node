@@ -4,10 +4,49 @@ import type { Db } from "../../db/db.js";
 import type { App } from "../deps.js";
 import { ApiError } from "../errors.js";
 import { budgeted, pageOf, Paging, type Page } from "../paging.js";
-import { AsOfBlock, errors, HexOut, Int } from "../schemas/common.js";
+import { AsOfBlock, errors, HexOut, Int, Nullable } from "../schemas/common.js";
 import { jsonb } from "../wire.js";
 
 /** The allowlist and the model catalog: two small, curation-written listings. */
+
+/**
+ * A model's limits, as `/v1/models` and `/v1/sync/models` both serve them. Not
+ * on chain: an operator sets them on the `models` row, and each is `null` until
+ * set.
+ */
+export const ModelLimits = {
+  context_length: Nullable(Int("The most tokens one request may carry, input and output together.")),
+  max_output_tokens: Nullable(Int("The most output tokens one request may produce.")),
+  input_modalities: Nullable(
+    Type.Array(Type.String(), { description: "What a request may carry, such as `text` and `image`." }),
+  ),
+  supported_parameters: Nullable(
+    Type.Array(Type.String(), { description: "The request parameters the model honours, such as `tools`." }),
+  ),
+};
+
+/** The {@link ModelLimits} columns of `models`, as a select list. */
+export const LIMIT_COLUMNS = "context_length, max_output_tokens, input_modalities, supported_parameters";
+
+export interface LimitRow {
+  context_length: bigint | null;
+  max_output_tokens: bigint | null;
+  input_modalities: string[] | null;
+  supported_parameters: string[] | null;
+}
+
+export const limitsOf = (row: LimitRow) => ({
+  context_length: row.context_length,
+  max_output_tokens: row.max_output_tokens,
+  input_modalities: row.input_modalities,
+  supported_parameters: row.supported_parameters,
+});
+
+/** A model name this catalog does not carry, as the catalog and the market probe refuse it. */
+export const modelNotFound = (name: string): ApiError =>
+  new ApiError(404, "invalid_request", `No such model: ${name}`, null, "model_not_found");
+
+type ModelRow = { model_id: bigint; name: string; enabled: boolean } & LimitRow;
 
 const Model = Type.Object({
   id: Type.String({ description: "The model name, org-qualified." }),
@@ -16,6 +55,7 @@ const Model = Type.Object({
   vorq: Type.Object({
     model_id: Int("The on-chain id an order names."),
     enabled: Type.Boolean({ description: "`false` for a retired model: never orderable, and absent from the `/v1/models` listing." }),
+    ...ModelLimits,
   }),
 });
 
@@ -80,8 +120,8 @@ export function catalogRoutes(
   // one the post door refuses.
   const models = async (page: Page, reply: FastifyReply, orderable: boolean) => {
     const asOf = await asOfBlock();
-    const { rows } = await db.query<{ model_id: bigint; name: string; enabled: boolean }>(
-      `SELECT model_id, name, enabled FROM models${orderable ? " WHERE enabled" : ""}
+    const { rows } = await db.query<ModelRow>(
+      `SELECT model_id, name, enabled, ${LIMIT_COLUMNS} FROM models${orderable ? " WHERE enabled" : ""}
        ORDER BY model_id DESC LIMIT $1 OFFSET $2`,
       [page.limit, page.offset],
     );
@@ -91,7 +131,7 @@ export function catalogRoutes(
         id: row.name,
         object: "model",
         owned_by: "vorq",
-        vorq: { model_id: row.model_id, enabled: row.enabled },
+        vorq: { model_id: row.model_id, enabled: row.enabled, ...limitsOf(row) },
       })),
       as_of_block: asOf,
     };
@@ -157,19 +197,17 @@ export function catalogRoutes(
       // below rather than answering 400 for what is, to a caller, an unknown model.
     }
     const asOf = await asOfBlock();
-    const { rows } = await db.query<{ model_id: bigint; name: string; enabled: boolean }>(
-      "SELECT model_id, name, enabled FROM models WHERE name = $1",
+    const { rows } = await db.query<ModelRow>(
+      `SELECT model_id, name, enabled, ${LIMIT_COLUMNS} FROM models WHERE name = $1`,
       [name],
     );
     const row = rows[0];
-    if (!row) {
-      throw new ApiError(404, "invalid_request", `No such model: ${name}`, null, "model_not_found");
-    }
+    if (!row) throw modelNotFound(name);
     return {
       id: row.name,
       object: "model",
       owned_by: "vorq",
-      vorq: { model_id: row.model_id, enabled: row.enabled },
+      vorq: { model_id: row.model_id, enabled: row.enabled, ...limitsOf(row) },
       as_of_block: asOf,
     };
     },

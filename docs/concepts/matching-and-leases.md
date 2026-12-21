@@ -35,7 +35,7 @@ When the owner requests its withdrawal, no claim can lock its balance (`OwnerExi
 
 ## The market probe
 
-A client asks for the market before it signs: `POST /v1/jobs` with the order's `model_id`, `sla_secs`, `units_in`, `units_out` and optional `designated`, and **no rates and no signature**. Optional `max_rate_in` and `max_rate_out` are ceilings: an ask above one is left out, and a side with no ceiling is unbounded. The answer is `402` with `candidates` only: every live ask within the ceilings that meets the other conditions above, ranked the same way, with no quote. An unpinned probe advances the rotation like an open-bid quote does.
+A client asks for the market before it signs: `POST /v1/jobs` with the model, by exactly one of `model` (its name) and `model_id`, the order's `sla_secs`, `units_in`, `units_out` and optional `designated`, and **no rates and no signature**. Optional `max_rate_in` and `max_rate_out` are ceilings: an ask above one is left out, and a side with no ceiling is unbounded. The answer is `402` with `model_id`, the id the order signs, and `candidates`: every live ask within the ceilings that meets the other conditions above, ranked the same way, with no quote. An unpinned probe advances the rotation like an open-bid quote does.
 
 The client then signs the first candidate's `rate_in` and `rate_out` with `designated` set to that provider, and continues with the normal quote.
 
