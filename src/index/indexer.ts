@@ -164,6 +164,15 @@ export async function cursorBlock(db: Queryable): Promise<bigint | null> {
 const HEADER_SPAN = 3n;
 
 /**
+ * How many times the block under the cursor is asked for, one block time apart,
+ * before its absence is called a reorg. The head and that block are two
+ * requests, and with several endpoints in `RPC_URL` they can be answered by two
+ * of them: one the first endpoint failed lands on the next, which may be a
+ * second behind and not have the block yet.
+ */
+const CURSOR_READS = 4;
+
+/**
  * What a tripped guard throws, everywhere it is thrown. One spelling, because
  * `/readyz`'s `reorg` reason and an operator's log line are the same event.
  */
@@ -256,28 +265,36 @@ export function startIndexer(chain: Chain, db: Db, config: Config): Indexer {
   ): Promise<void> {
     if (at === null) return;
 
-    let current: string;
-    try {
-      current = await chain.blockHash(at.block);
-    } catch (error) {
-      // The endpoint cannot produce the block the cursor rests on, and what that
-      // means depends on where its head is.
-      //
-      //   * **Head at or past it.** There is no innocent reading: the endpoint
-      //     claims a chain at least this long and cannot produce one of its
-      //     blocks. Treated as a replacement of it, and it trips.
-      //   * **Head behind it.** Indistinguishable from the lagging endpoint this
-      //     module already tolerates by refusing to rewind — a failover to a
-      //     node that is still syncing answers exactly this way, and latching
-      //     `forked` on it would turn a transient failover into a stop only a
-      //     rebuild clears. It is re-raised instead, so the tick fails, the
-      //     cursor stays put and the range is retried; readiness is already
-      //     false while the head is behind the cursor. A chain that really did
-      //     get shorter is caught the moment it grows back past the cursor,
-      //     because the block there then hashes differently.
-      if (!(error instanceof BlockNotFoundError) || head < at.block) throw error;
-      forked = at.block;
-      throw reorgStop(at.block);
+    let current: string | undefined;
+    for (let read = 1; current === undefined; read++) {
+      try {
+        current = await chain.blockHash(at.block);
+      } catch (error) {
+        // The endpoint cannot produce the block the cursor rests on, and what that
+        // means depends on where its head is.
+        //
+        //   * **Head at or past it.** The one innocent reading is that the head
+        //     and this read were answered by two endpoints and the second is
+        //     behind, so the block is asked for {@link CURSOR_READS} times, a
+        //     block time apart. Still missing after that, the endpoint claims a
+        //     chain at least this long and cannot produce one of its blocks:
+        //     treated as a replacement of it, and it trips.
+        //   * **Head behind it.** Indistinguishable from the lagging endpoint this
+        //     module already tolerates by refusing to rewind — a failover to a
+        //     node that is still syncing answers exactly this way, and latching
+        //     `forked` on it would turn a transient failover into a stop only a
+        //     rebuild clears. It is re-raised instead, so the tick fails, the
+        //     cursor stays put and the range is retried; readiness is already
+        //     false while the head is behind the cursor. A chain that really did
+        //     get shorter is caught the moment it grows back past the cursor,
+        //     because the block there then hashes differently.
+        if (!(error instanceof BlockNotFoundError) || head < at.block) throw error;
+        if (read === CURSOR_READS) {
+          forked = at.block;
+          throw reorgStop(at.block);
+        }
+        await new Promise((resolve) => setTimeout(resolve, config.blockTimeMs));
+      }
     }
 
     if (sameHash(current, at.hash)) return;

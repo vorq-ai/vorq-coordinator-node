@@ -248,6 +248,8 @@ interface StubOptions {
    * cannot serve a block of it.
    */
   missingBlocks?: bigint[];
+  /** How many reads a block in `missingBlocks` stays missing for. Unset: always. */
+  missingReads?: number;
 }
 
 interface Stub {
@@ -257,6 +259,7 @@ interface Stub {
   blockTags: string[];
   /** How many times the head was resolved (`eth_blockNumber` or the `latest` header). */
   headReads: number;
+  missingReads: number;
   logs: Canned[];
   setLatest(block: bigint): void;
   /**
@@ -313,7 +316,7 @@ function makeStub(options: StubOptions = {}): Stub {
   const getLogsCalls: GetLogsCall[] = [];
   const blockTags: string[] = [];
 
-  const stub = { getLogsCalls, blockTags, headReads: 0, logs } as Stub;
+  const stub = { getLogsCalls, blockTags, headReads: 0, missingReads: 0, logs } as Stub;
 
   const handler = {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -334,7 +337,10 @@ function makeStub(options: StubOptions = {}): Stub {
           }
           if (tag.startsWith("0x")) {
             const block = BigInt(tag);
-            if (options.missingBlocks?.includes(block) === true) return null;
+            if (options.missingBlocks?.includes(block) === true) {
+              stub.missingReads += 1;
+              if (options.missingReads === undefined || stub.missingReads <= options.missingReads) return null;
+            }
             const answer = headerAt(block);
             options.onBlockHash?.(block);
             return answer;
@@ -1113,11 +1119,29 @@ describe.skipIf(!TEST_DATABASE_URL)("startIndexer", () => {
       expect(await cursorBlock(db)).toBe(20n);
 
       const pruned = makeStub({ logs: [posted(2n)], latest: 25n, missingBlocks: [20n] });
-      const afterFailover = startIndexer(pruned.chain, db, config());
+      const afterFailover = startIndexer(pruned.chain, db, config({ blockTimeMs: 5 }));
       running.push(afterFailover);
 
       await expect(afterFailover.poll()).rejects.toThrow(/reorg under the cursor at block 20/);
       await expect(afterFailover.status()).resolves.toMatchObject({ ready: false, forked: 20n });
+      // Asked for more than once before its absence was believed.
+      expect(pruned.missingReads).toBe(4);
+    });
+
+    it("does not trip when the block under the cursor is missing on one read and there on the next", async () => {
+      // Two endpoints in `RPC_URL`: the head came from the first, the read of
+      // the cursor's block was failed by it and answered by the second, which
+      // was a second behind. The block is there when asked again.
+      const stub = makeStub({ logs: [posted(2n)], latest: 20n });
+      const indexer = start(stub);
+      await indexer.coldStart();
+
+      const behindOnce = makeStub({ logs: [posted(2n)], latest: 25n, missingBlocks: [20n], missingReads: 2 });
+      const afterFailover = startIndexer(behindOnce.chain, db, config({ blockTimeMs: 5 }));
+      running.push(afterFailover);
+
+      await afterFailover.poll();
+      await expect(afterFailover.status()).resolves.toMatchObject({ cursor: 25n, forked: null });
     });
 
     it("does not trip when the endpoint is simply behind the cursor", async () => {

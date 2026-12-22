@@ -226,13 +226,30 @@ const RPC_FAILURE_LOG_MS = 60_000;
  *
  * Every request starts at the first endpoint, so one that is out of quota costs
  * a refused call per request until it is removed from the list or works again.
- * That is why its failures are logged: at most one line a minute per endpoint,
- * naming the host only, because the URL carries the key and so does viem's own
- * message.
+ * That is why its failures are logged: at most one line a minute per endpoint.
+ *
+ * The line never carries the endpoint's key. It names the host, and the reason
+ * is an HTTP status, or the endpoint's JSON-RPC code and message with every URL
+ * and every piece of a configured URL's path and query cut out: an error page
+ * can echo the request path, and the path is where the key is.
  */
 export function rpcTransport(urls: readonly string[]): Transport {
   const failover = fallback(urls.map((url) => http(url)));
   const reported = new Map<string, { at: number; failed: number }>();
+  const secrets = urls
+    .flatMap((url) => {
+      const { pathname, search, username, password } = new URL(url);
+      return [...pathname.split("/"), ...search.slice(1).split(/[&=]/), username, password];
+    })
+    .filter((piece) => piece.length >= 8);
+  const reason = (error: Error): string => {
+    const { status, code, details } = error as { status?: unknown; code?: unknown; details?: unknown };
+    if (typeof status === "number") return `HTTP ${status}`;
+    if (typeof code !== "number" || typeof details !== "string") return error.name;
+    let text = details.replace(/https?:\/\/\S+/g, "<url>");
+    for (const secret of secrets) text = text.replaceAll(secret, "<key>");
+    return `${code} ${text}`;
+  };
 
   return (parameters) => {
     const built = failover(parameters);
@@ -242,9 +259,7 @@ export function rpcTransport(urls: readonly string[]): Transport {
       const seen = reported.get(host) ?? { at: 0, failed: 0 };
       seen.failed += 1;
       if (Date.now() - seen.at >= RPC_FAILURE_LOG_MS) {
-        const { details, shortMessage } = error as { details?: string; shortMessage?: string };
-        const why = (details ?? shortMessage ?? error.name).replace(/https?:\/\/\S+/g, "<url>");
-        console.warn(`rpc: ${host} failed ${seen.failed} request(s), last ${method}: ${why}`);
+        console.warn(`rpc: ${host} failed ${seen.failed} request(s), last ${method}: ${reason(error)}`);
         seen.at = Date.now();
         seen.failed = 0;
       }

@@ -4,7 +4,7 @@ import { createPublicClient } from "viem";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { rpcTransport } from "../src/chain/client.js";
 
-type Answer = { result: unknown } | { error: { code: number; message: string } };
+type Answer = { result: unknown } | { error: { code: number; message: unknown } } | { status: number; body: string };
 
 /** A loopback JSON-RPC endpoint that gives every request the same answer. */
 async function endpoint(answer: Answer): Promise<{ url: string; host: string; calls: string[]; server: Server }> {
@@ -15,6 +15,11 @@ async function endpoint(answer: Answer): Promise<{ url: string; host: string; ca
     request.on("end", () => {
       const { id, method } = JSON.parse(body) as { id: number; method: string };
       calls.push(method);
+      if ("status" in answer) {
+        response.statusCode = answer.status;
+        response.end(answer.body);
+        return;
+      }
       response.setHeader("content-type", "application/json");
       response.end(JSON.stringify({ jsonrpc: "2.0", id, ...answer }));
     });
@@ -51,8 +56,33 @@ describe("rpcTransport", () => {
     expect(first.calls).toEqual(["eth_blockNumber", "eth_blockNumber"]);
     expect(second.calls).toEqual(["eth_blockNumber", "eth_blockNumber"]);
     expect(warn.mock.calls).toEqual([
-      [`rpc: ${first.host} failed 1 request(s), last eth_blockNumber: Insufficient RU balance`],
+      [`rpc: ${first.host} failed 1 request(s), last eth_blockNumber: 10007 Insufficient RU balance`],
     ]);
+  });
+
+  it("never logs the key: not from an error page that echoes the path, nor from an error message that does", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const page = await up({ status: 404, body: "Cannot POST /v1/secret-key" });
+    const echo = await up({
+      error: { code: -32002, message: "plan limit, visit https://console.example/secret-key or see /v1/secret-key" },
+    });
+    const last = await up({ result: "0x10" });
+    const client = createPublicClient({ transport: rpcTransport([page.url, echo.url, last.url]), cacheTime: 0 });
+
+    expect(await client.getBlockNumber()).toBe(16n);
+    expect(warn.mock.calls).toEqual([
+      [`rpc: ${page.host} failed 1 request(s), last eth_blockNumber: HTTP 404`],
+      [`rpc: ${echo.host} failed 1 request(s), last eth_blockNumber: -32002 plan limit, visit <url> or see /v1/<key>`],
+    ]);
+  });
+
+  it("still sends the request on when an endpoint's error message is not text", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const odd = await up({ error: { code: 7, message: { nested: true } } });
+    const last = await up({ result: "0x10" });
+    const client = createPublicClient({ transport: rpcTransport([odd.url, last.url]), cacheTime: 0 });
+
+    expect(await client.getBlockNumber()).toBe(16n);
   });
 
   it("raises the last endpoint's error when every endpoint fails", async () => {
