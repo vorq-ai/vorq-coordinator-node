@@ -44,7 +44,7 @@ const ADDRESSES: Addresses = {
 
 function config(overrides: Partial<Config> = {}): Config {
   return {
-    rpcUrl: "http://localhost:8545",
+    rpcUrls: ["http://localhost:8545"],
     getLogsCap: 5000,
     dbUrl: TEST_DATABASE_URL ?? "postgres://unused",
     relayerKey: DUMMY_KEY,

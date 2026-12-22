@@ -41,7 +41,7 @@ const ADDRESSES: Addresses = {
 };
 
 const config = (corsOrigins: string[]): Config => ({
-  rpcUrl: "http://localhost:8545",
+  rpcUrls: ["http://localhost:8545"],
   getLogsCap: 5000,
   dbUrl: "postgres://unused",
   relayerKey: DUMMY_KEY,

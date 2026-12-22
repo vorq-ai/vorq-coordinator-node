@@ -433,7 +433,7 @@ export async function startNode(
   await db.migrate();
 
   const rpc: RpcCall[] = [];
-  const chain = makeChain(config, recordingHttp(config.rpcUrl, rpc));
+  const chain = makeChain(config, recordingHttp(config.rpcUrls[0]!, rpc));
   // The boot assertion, run here too (R6): it is the one check that proves this
   // suite is pointed at a chain whose payment token matches what every quote names.
   await assertDomains(chain.publicClient, config.addresses);

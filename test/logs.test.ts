@@ -57,7 +57,7 @@ const ADDRESSES: Addresses = {
 
 function config(overrides: Partial<Config> = {}): Config {
   return {
-    rpcUrl: "http://localhost:8545",
+    rpcUrls: ["http://localhost:8545"],
     getLogsCap: 5000,
     dbUrl: "postgres://unused",
     relayerKey: DUMMY_KEY,
@@ -368,6 +368,25 @@ describe("fetchLogsChunked", () => {
 
     expect(stub.getLogsCalls.filter((c) => c.failed).map((c) => c.span)).toEqual([1000n, 500n, 250n]);
     expect(logs).toHaveLength(expectedLogCount(0, 1999));
+  });
+
+  it("halves on a free plan's code 35 \"ranges over 100 blocks\" refusal", async () => {
+    // Measured on Base mainnet 2026-12-22; unrecognised, a catch-up served by
+    // that endpoint fails on every tick.
+    const stub = makeStub({
+      maxSpan: 100,
+      failWith: { code: 35, message: "ranges over 100 blocks are not supported on free plan" },
+    });
+
+    const logs = await fetchLogsChunked(stub.client, {
+      address: CONTRACTS,
+      fromBlock: 0n,
+      toBlock: 999n,
+      cap: 400,
+    });
+
+    expect(stub.getLogsCalls.filter((c) => c.failed).map((c) => c.span)).toEqual([400n, 200n]);
+    expect(logs).toHaveLength(expectedLogCount(0, 999));
   });
 
   it("does not halve a refusal from a node behind the range's end", async () => {

@@ -201,8 +201,11 @@ export interface Addresses {
 }
 
 export interface Config {
-  /** JSON-RPC endpoint. `eth_getLogs` here is range-capped; the indexer chunks. */
-  rpcUrl: string;
+  /**
+   * JSON-RPC endpoints, in order of preference: a request an endpoint fails is
+   * sent to the next one. `eth_getLogs` here is range-capped; the indexer chunks.
+   */
+  rpcUrls: string[];
   /** Largest block span a single `eth_getLogs` call may request. */
   getLogsCap: number;
   dbUrl: string;
@@ -739,6 +742,29 @@ function loadEscrow(env: Env): EscrowConfig {
 }
 
 /**
+ * `RPC_URL`: one http(s) URL, or several separated by commas, in order of
+ * preference.
+ *
+ * A refusal names the entry by its position and never prints it: an endpoint's
+ * URL carries its key.
+ */
+function rpcUrls(env: Env): string[] {
+  const entries = (read(env, "RPC_URL") ?? DEFAULTS.RPC_URL).split(",").map((entry) => entry.trim());
+  entries.forEach((entry, index) => {
+    let parsed: URL | undefined;
+    try {
+      parsed = new URL(entry);
+    } catch {
+      parsed = undefined;
+    }
+    if (parsed === undefined || (parsed.protocol !== "http:" && parsed.protocol !== "https:")) {
+      throw new Error(`RPC_URL entry ${index + 1} of ${entries.length} must be an http(s) URL`);
+    }
+  });
+  return entries;
+}
+
+/**
  * A peer's base URL, or `null`, refusing anything that is not an http(s) origin.
  *
  * Checked here rather than at the first request because the failure is otherwise
@@ -1115,7 +1141,7 @@ function loadAddresses(env: Env): Addresses {
 export function loadConfig(env: Env = process.env): Config {
   const addresses = loadAddresses(env);
   return {
-    rpcUrl: read(env, "RPC_URL") ?? DEFAULTS.RPC_URL,
+    rpcUrls: rpcUrls(env),
     getLogsCap: integer(env, "GETLOGS_CAP"),
     dbUrl: required(env, "DATABASE_URL"),
     relayerKey: required(env, "RELAYER_KEY"),

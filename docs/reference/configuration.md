@@ -46,7 +46,7 @@ Every key is required:
 | `RELAYER_KEY` | required | | Private key of the account that signs and pays for relayed transactions. |
 | `SIWX_DOMAINS` | required | | Comma-separated `host[:port]` authorities a `sign-in-with-x` header may name: the public API host, any private host providers call, and the web app's host, such as `api.example.com,coordinator.internal:8402,example.com`. Lower case, with a dotted name, an IPv4 address or `localhost`; anything else is refused at boot. See [Auth API](./auth-api.md). |
 | `PUBLIC_URL` | required | | This node's public origin, `scheme://host[:port]` with no path and no trailing slash, such as `https://api.example.com`. A sync hold refused for a short balance names the wallet's top-up URL under it. |
-| `RPC_URL` | `http://localhost:8545` | | JSON-RPC endpoint. |
+| `RPC_URL` | `http://localhost:8545` | | JSON-RPC endpoint, or several separated by commas in order of preference. Every request starts at the first; one it fails is sent to the next, and each endpoint's failures are logged by host at most once a minute. Use endpoints with a key: a keyless public pool serves nodes at different heads, which stops the index. |
 | `PORT` | `8402` | `1`–`65535` | HTTP port. The server binds `0.0.0.0`. |
 | `CORS_ORIGINS` | unset | | Comma-separated exact browser origins, such as `https://app.example.com,http://localhost:3000`. Unset sends no CORS headers. `*`, wildcard hosts, paths and trailing slashes are refused at boot. |
 

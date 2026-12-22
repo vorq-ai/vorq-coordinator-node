@@ -55,7 +55,7 @@ export const ADDRESSES: Addresses = {
 
 export function testConfig(overrides: Partial<Config> = {}): Config {
   return {
-    rpcUrl: "http://localhost:8545",
+    rpcUrls: ["http://localhost:8545"],
     getLogsCap: 5000,
     dbUrl: process.env.TEST_DATABASE_URL ?? "postgres://unused",
     relayerKey: RELAYER_KEY,

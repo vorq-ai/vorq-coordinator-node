@@ -2,7 +2,9 @@ import {
   createPublicClient,
   createWalletClient,
   defineChain,
+  fallback,
   http,
+  shouldThrow,
   type Chain as ViemChain,
   type Hex,
   type PublicClient,
@@ -213,22 +215,61 @@ export async function headBlockOf(reader: ChainReader): Promise<bigint> {
   return readerOf(reader).getBlockNumber({ cacheTime: 0 });
 }
 
+/** How often one endpoint's failures are reported. */
+const RPC_FAILURE_LOG_MS = 60_000;
+
+/**
+ * The transport over `urls`, in order: a request the first endpoint fails is
+ * sent to the next, and the caller sees an error only when the last one fails
+ * too. An answer that is the contract's own (a revert) is not a failure of the
+ * endpoint and is not sent on.
+ *
+ * Every request starts at the first endpoint, so one that is out of quota costs
+ * a refused call per request until it is removed from the list or works again.
+ * That is why its failures are logged: at most one line a minute per endpoint,
+ * naming the host only, because the URL carries the key and so does viem's own
+ * message.
+ */
+export function rpcTransport(urls: readonly string[]): Transport {
+  const failover = fallback(urls.map((url) => http(url)));
+  const reported = new Map<string, { at: number; failed: number }>();
+
+  return (parameters) => {
+    const built = failover(parameters);
+    built.value?.onResponse(({ status, error, method, transport }) => {
+      if (status !== "error" || shouldThrow(error)) return;
+      const host = new URL((transport.value as { url: string }).url).host;
+      const seen = reported.get(host) ?? { at: 0, failed: 0 };
+      seen.failed += 1;
+      if (Date.now() - seen.at >= RPC_FAILURE_LOG_MS) {
+        const { details, shortMessage } = error as { details?: string; shortMessage?: string };
+        const why = (details ?? shortMessage ?? error.name).replace(/https?:\/\/\S+/g, "<url>");
+        console.warn(`rpc: ${host} failed ${seen.failed} request(s), last ${method}: ${why}`);
+        seen.at = Date.now();
+        seen.failed = 0;
+      }
+      reported.set(host, seen);
+    });
+    return built;
+  };
+}
+
 /**
  * Builds the chain handle from configuration.
  *
  * `transport` exists so unit tests can drive this over a canned handler; in
- * production it is left out and an HTTP transport to `config.rpcUrl` is used.
+ * production it is left out and {@link rpcTransport} over `config.rpcUrls` is used.
  */
 export function makeChain(config: Config, transport?: Transport): Chain {
   const chain = defineChain({
     id: config.addresses.chainId,
     name: "vorq",
     nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 },
-    rpcUrls: { default: { http: [config.rpcUrl] } },
+    rpcUrls: { default: { http: config.rpcUrls } },
   });
 
   const account = relayerAccount(config.relayerKey);
-  const wire = transport ?? http(config.rpcUrl);
+  const wire = transport ?? rpcTransport(config.rpcUrls);
 
   // `cacheTime: 0`, and it is load-bearing. viem caches `getBlockNumber` for
   // `cacheTime`, which **defaults to `pollingInterval` (4000 ms)** — so the

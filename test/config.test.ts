@@ -45,7 +45,7 @@ describe("loadConfig defaults", () => {
 
     expect(cfg.port).toBe(8402);
     expect(cfg.getLogsCap).toBe(5000);
-    expect(cfg.rpcUrl).toBe("http://localhost:8545");
+    expect(cfg.rpcUrls).toEqual(["http://localhost:8545"]);
     expect(cfg.blockTimeMs).toBe(2000);
     expect(cfg.readyLagBlocks).toBe(7);
     // R76: the relayer account is one nonce sequence, so relays are serial by
@@ -109,7 +109,24 @@ describe("loadConfig defaults", () => {
     expect(cfg.getLogsCap).toBe(1000);
     expect(cfg.blockTimeMs).toBe(12000);
     expect(cfg.readyLagBlocks).toBe(2);
-    expect(cfg.rpcUrl).toBe("http://chain.internal:8545");
+    expect(cfg.rpcUrls).toEqual(["http://chain.internal:8545"]);
+  });
+
+  it("reads RPC_URL as an ordered list", () => {
+    const cfg = loadConfig({ ...required, RPC_URL: "https://a.example/key1, http://b.internal:8545" });
+    expect(cfg.rpcUrls).toEqual(["https://a.example/key1", "http://b.internal:8545"]);
+  });
+
+  it("refuses an RPC_URL entry that is not an http(s) URL, by position and without printing it", () => {
+    for (const bad of ["https://a.example/key1,", "https://a.example/key1,ws://b.example/key2", "https://a.example/key1,b.example/key2"]) {
+      let message = "";
+      try {
+        loadConfig({ ...required, RPC_URL: bad });
+      } catch (error) {
+        message = (error as Error).message;
+      }
+      expect(message).toBe("RPC_URL entry 2 of 2 must be an http(s) URL");
+    }
   });
 
   it("rejects a non-numeric override, naming the variable and its range", () => {
