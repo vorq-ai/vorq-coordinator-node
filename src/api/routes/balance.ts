@@ -488,7 +488,7 @@ function topupRoutes(
       503,
       "relay_unavailable",
       `the payment settled${settled?.transaction ? ` (${settled.transaction})` : ""} and the credit has not ` +
-        `landed (${cause instanceof Error ? cause.message : String(cause)}). Send the same request again to ` +
+        `landed (${(cause instanceof Error ? cause.message : String(cause)).split("\n")[0]}). Send the same request again to ` +
         "complete it: it settles nothing a second time.",
       null,
       "sweep_pending",

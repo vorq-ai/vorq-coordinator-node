@@ -226,29 +226,82 @@ const RPC_FAILURE_LOG_MS = 60_000;
  *
  * Every request starts at the first endpoint, so one that is out of quota costs
  * a refused call per request until it is removed from the list or works again.
- * That is why its failures are logged: at most one line a minute per endpoint.
+ * That is why its failures are logged: at most one line a minute per endpoint,
+ * naming the host and an HTTP status or the endpoint's JSON-RPC code and message.
  *
- * The line never carries the endpoint's key. It names the host, and the reason
- * is an HTTP status, or the endpoint's JSON-RPC code and message with every URL
- * and every piece of a configured URL's path and query cut out: an error page
- * can echo the request path, and the path is where the key is.
+ * **No error that leaves this transport carries an endpoint's key.** An
+ * endpoint's URL is its key, and viem writes the full URL into every transport
+ * error (`URL: …` in the message, the `url` property, the stack), which is then
+ * logged whole by a dozen callers, sent to Sentry, and quoted in a response
+ * body. An error page can echo the request path too. So every error is rewritten
+ * here, once, before any caller sees it: each configured URL becomes its origin,
+ * and every piece of a configured URL's path, query and credentials becomes
+ * `<key>`, in the error's text and in the `data` an endpoint attached to it.
  */
 export function rpcTransport(urls: readonly string[]): Transport {
-  const failover = fallback(urls.map((url) => http(url)));
-  const reported = new Map<string, { at: number; failed: number }>();
+  // The URL as configured and as viem prints it (`URL.href`: host in lower case, default port dropped).
+  const origins = urls.flatMap((url) => {
+    const { href, origin } = new URL(url);
+    return [[url, origin], [href, origin]] as const;
+  });
   const secrets = urls
     .flatMap((url) => {
       const { pathname, search, username, password } = new URL(url);
       return [...pathname.split("/"), ...search.slice(1).split(/[&=]/), username, password];
     })
     .filter((piece) => piece.length >= 8);
+  const keyless = (text: string): string => {
+    let out = text;
+    for (const [url, origin] of origins) out = out.replaceAll(url, origin);
+    for (const secret of secrets) out = out.replaceAll(secret, "<key>");
+    return out;
+  };
+  /** `data` of a JSON-RPC error is the endpoint's to fill: revert bytes, or an object that can echo the path. */
+  const keylessData = (value: unknown, depth = 0): unknown => {
+    if (typeof value === "string") return keyless(value);
+    if (typeof value !== "object" || value === null || depth === 6) return value;
+    if (Array.isArray(value)) return value.map((item) => keylessData(item, depth + 1));
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, keylessData(item, depth + 1)]));
+  };
+  /** Rewrites the error and its causes in place; `Reflect.set` so a frozen one cannot make this throw. */
+  const scrubbed = (error: unknown): unknown => {
+    let node: unknown = error;
+    for (let depth = 0; typeof node === "object" && node !== null && depth < 10; depth++) {
+      const fields = node as Record<string, unknown>;
+      for (const key of ["message", "stack", "details", "shortMessage", "url"]) {
+        const value = fields[key];
+        if (typeof value === "string") Reflect.set(fields, key, keyless(value));
+      }
+      const meta = fields.metaMessages;
+      if (Array.isArray(meta)) {
+        Reflect.set(fields, "metaMessages", meta.map((line) => (typeof line === "string" ? keyless(line) : line)));
+      }
+      if (fields.data !== undefined) Reflect.set(fields, "data", keylessData(fields.data));
+      node = fields.cause;
+    }
+    return error;
+  };
+  const endpoint = (url: string): Transport => (parameters) => {
+    const built = http(url)(parameters);
+    return {
+      ...built,
+      request: async (args, options) => {
+        try {
+          return await built.request(args, options);
+        } catch (error) {
+          throw scrubbed(error);
+        }
+      },
+    };
+  };
+
+  const failover = fallback(urls.map(endpoint));
+  const reported = new Map<string, { at: number; failed: number }>();
   const reason = (error: Error): string => {
     const { status, code, details } = error as { status?: unknown; code?: unknown; details?: unknown };
     if (typeof status === "number") return `HTTP ${status}`;
     if (typeof code !== "number" || typeof details !== "string") return error.name;
-    let text = details.replace(/https?:\/\/\S+/g, "<url>");
-    for (const secret of secrets) text = text.replaceAll(secret, "<key>");
-    return `${code} ${text}`;
+    return `${code} ${details.replace(/https?:\/\/\S+/g, "<url>")}`;
   };
 
   return (parameters) => {

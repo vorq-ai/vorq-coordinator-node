@@ -1,10 +1,14 @@
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
+import { inspect } from "node:util";
 import { createPublicClient } from "viem";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { rpcTransport } from "../src/chain/client.js";
 
-type Answer = { result: unknown } | { error: { code: number; message: unknown } } | { status: number; body: string };
+type Answer =
+  | { result: unknown }
+  | { error: { code: number; message: unknown; data?: unknown } }
+  | { status: number; body: string };
 
 /** A loopback JSON-RPC endpoint that gives every request the same answer. */
 async function endpoint(answer: Answer): Promise<{ url: string; host: string; calls: string[]; server: Server }> {
@@ -75,6 +79,31 @@ describe("rpcTransport", () => {
       [`rpc: ${echo.host} failed 1 request(s), last eth_blockNumber: -32002 plan limit, visit <url> or see /v1/<key>`],
     ]);
   });
+
+  it("gives the caller an error with no key in it: message, stack, properties and causes", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const refusing = await up(OUT_OF_QUOTA);
+    const page = await up({ status: 404, body: "Cannot POST /v1/secret-key" });
+    const attached = await up({
+      error: { code: 10007, message: "denied", data: { path: "/v1/secret-key", tried: ["/v1/secret-key"] } },
+    });
+    // A key too short to be cut as a piece, in a URL viem prints differently from how it was configured.
+    const short = await up(OUT_OF_QUOTA);
+    const shortUrl = `http://LOCALHOST:${new URL(short.url).port}/abc1234`;
+    const gone = await up({ result: "0x10" });
+    await new Promise((resolve) => gone.server.close(resolve));
+
+    for (const url of [refusing.url, page.url, attached.url, gone.url, shortUrl]) {
+      const client = createPublicClient({ transport: rpcTransport([url]), cacheTime: 0 });
+      const error = (await client.getBlockNumber({ cacheTime: 0 }).catch((raised: unknown) => raised)) as Error;
+
+      expect(error).toBeInstanceOf(Error);
+      const everything = [inspect(error, { depth: 12 }), error.message, error.stack, JSON.stringify(error)].join("\n");
+      expect(everything).not.toMatch(/secret-key|abc1234/);
+      // The host stays, so the failing endpoint can still be told from the others.
+      expect(everything).toContain(new URL(url).origin);
+    }
+  }, 30_000);
 
   it("still sends the request on when an endpoint's error message is not text", async () => {
     vi.spyOn(console, "warn").mockImplementation(() => undefined);

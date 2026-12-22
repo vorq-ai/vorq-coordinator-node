@@ -6,7 +6,7 @@ import { Ajv2020 } from "ajv/dist/2020.js";
 import { decodeFunctionData, getAddress, hashTypedData, serializeErc6492Signature, type Hex } from "viem";
 import type { PrivateKeyAccount } from "viem/accounts";
 import { importJWK, jwtVerify, decodeProtectedHeader } from "jose";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { jobRegistryAbi } from "../src/abi/jobRegistry.js";
 import { buildApp } from "../src/api/app.js";
 import type { Config } from "../src/config.js";
@@ -465,6 +465,30 @@ describe("POST /v1/deposits/x402/{owner} — the payment", () => {
     expect(settle.statusCode).toBe(503);
     expect(settle.json().error).toMatchObject({ type: "facilitator_unavailable", code: "settle_indeterminate" });
     expect(stub.broadcasts).toHaveLength(0);
+  });
+
+  it("names a failed receipt wait by its first line: a chain error's other lines stay in the node", async () => {
+    build({ chain: { receiptMissing: true } });
+    await app!.ready();
+    const header = await payment();
+    // The receipt wait is 60 s of polling; the clock is faked and stepped, with
+    // real I/O (the facilitator is a loopback server) let through between steps.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+    try {
+      let answer: Awaited<ReturnType<typeof pay>> | undefined;
+      void pay(header).then((response) => (answer = response));
+      for (let step = 0; answer === undefined && step < 400; step++) {
+        await vi.advanceTimersByTimeAsync(500);
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      if (answer === undefined) throw new Error("the payment was not answered");
+
+      expect(answer.statusCode).toBe(503);
+      expect(answer.json().error).toMatchObject({ code: "sweep_pending" });
+      expect(answer.json().error.message).toMatch(/has not landed \(Timed out while waiting for transaction[^\n]*\)\. Send the same/);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("answers a sweep that fails after the settle as retryable sweep_pending, and the retry credits once", async () => {
